@@ -37,11 +37,19 @@ with st.sidebar:
         if not api_key.strip():
             st.error("Enter a YouTube Data API v3 key in the sidebar first.")
         else:
+            _diag_conn = None
+            _diag_ok, _diag_msg, _diag_channel = False, "", None
             try:
-                _diag_conn = research_db.connect()
-            except Exception:
-                _diag_conn = None
-            _diag_ok, _diag_msg, _diag_channel = check_api_connection(api_key.strip(), _diag_conn)
+                try:
+                    _diag_conn = research_db.connect()
+                except Exception:
+                    _diag_conn = None
+                _diag_ok, _diag_msg, _diag_channel = check_api_connection(api_key.strip(), _diag_conn)
+            finally:
+                # The diagnostic's SQLite connection is always closed,
+                # whether the diagnostic succeeds, fails or is blocked.
+                if _diag_conn is not None:
+                    _diag_conn.close()
             if _diag_ok:
                 st.success(f"API connection OK — YouTube returned channel ID {_diag_channel}. The diagnostic cost 1 quota unit.")
             else:

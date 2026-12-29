@@ -152,6 +152,20 @@ def test_diagnostic_network_error_never_leaks_key(tmp_path):
     assert "Network request failed" in message
 
 
+def test_app_diagnostic_connection_is_closed_in_finally():
+    """Code-quality guard: app.py's diagnostic block must close its SQLite
+    connection in a finally block (app.py itself needs Streamlit to run,
+    so this checks the wiring in source, like the chunks test in the
+    Phase 2.2 suite)."""
+    app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
+    block_start = app_source.index("Test API connection (1 unit)")
+    block = app_source[block_start:block_start + 1600]
+    assert "check_api_connection" in block
+    assert "finally:" in block
+    assert "_diag_conn.close()" in block
+    assert block.index("check_api_connection") < block.index("finally:") < block.index("_diag_conn.close()")
+
+
 def test_diagnostic_empty_result_is_not_success(tmp_path):
     conn = _fresh_conn(tmp_path)
     calls, restore = _stub(response=_EmptyResponse())
