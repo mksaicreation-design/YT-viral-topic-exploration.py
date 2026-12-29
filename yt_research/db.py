@@ -1,0 +1,163 @@
+"""Phase A — implemented 29 Dec 2026 on branch work/phase-a.
+
+SQLite persistence for the research engine. New in Phase A: the current app
+keeps results only in Streamlit session state, so nothing survives a run.
+This module adds storage WITHOUT changing any scoring behaviour: snapshots
+store the scores exactly as the existing formulas produce them, which is
+what later makes week-over-week momentum measurable (Phase B).
+
+The database file (research.db) is local-only and gitignored. On Streamlit
+Cloud's free tier the filesystem is ephemeral, so the DB is treated as a
+local-first store; Phase D addresses durable snapshots via Actions.
+"""
+import json
+import sqlite3
+
+import pandas as pd
+from datetime import datetime, timezone
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS profiles (
+    profile_key   TEXT PRIMARY KEY,
+    display_name  TEXT NOT NULL,
+    platform      TEXT NOT NULL,          -- 'youtube' | 'facebook'
+    external_id   TEXT,                   -- channel ID or Page ID (public)
+    niche         TEXT,
+    enabled       INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_key   TEXT NOT NULL REFERENCES profiles(profile_key),
+    started_at    TEXT NOT NULL,          -- ISO 8601 UTC
+    finished_at   TEXT,
+    params_json   TEXT NOT NULL,          -- days, max_per_keyword, filters...
+    quota_cost    INTEGER NOT NULL DEFAULT 0,
+    status        TEXT NOT NULL DEFAULT 'running'  -- running|complete|error
+);
+
+CREATE TABLE IF NOT EXISTS videos (
+    video_id         TEXT PRIMARY KEY,
+    channel_id       TEXT,
+    channel_title    TEXT,
+    title            TEXT,
+    description_snippet TEXT,
+    published_at     TEXT,                -- ISO 8601 UTC
+    thumbnail_url    TEXT,
+    duration_seconds INTEGER,             -- NEW in Phase A (was fetched, unused)
+    width            INTEGER,             -- NEW: aspect evidence; NULL when no source supplies it (Data API v3 returns none)
+    height           INTEGER,             -- NEW: as above
+    format_class     TEXT,                -- 'short' | 'long' | 'unknown' (see duration.py; never feeds scoring)
+    first_seen_run   INTEGER REFERENCES runs(run_id),
+    last_seen_run    INTEGER REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS video_snapshots (
+    snapshot_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            INTEGER NOT NULL REFERENCES runs(run_id),
+    video_id          TEXT NOT NULL REFERENCES videos(video_id),
+    captured_at       TEXT NOT NULL,
+    keyword           TEXT,
+    views             INTEGER,
+    likes             INTEGER,
+    comments          INTEGER,
+    subscribers       INTEGER,            -- NULL when the channel hides counts
+    views_per_day     REAL,
+    views_per_sub     REAL,
+    viral_score       REAL,
+    viral_potential   INTEGER,
+    opportunity_score INTEGER,
+    opportunity_label TEXT,
+    topic_competition TEXT,
+    UNIQUE (run_id, video_id)
+);
+
+CREATE TABLE IF NOT EXISTS quota_ledger (
+    date_pt     TEXT PRIMARY KEY,         -- quota day, Pacific Time (YouTube resets midnight PT)
+    units_used  INTEGER NOT NULL DEFAULT 0,
+    units_cap   INTEGER NOT NULL DEFAULT 9000
+);
+
+CREATE INDEX IF NOT EXISTS idx_snap_video ON video_snapshots(video_id);
+CREATE INDEX IF NOT EXISTS idx_runs_profile ON runs(profile_key, started_at);
+"""
+
+
+def connect(path="research.db"):
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def start_run(conn, profile_key, params, quota_cost):
+    cur = conn.execute(
+        "INSERT INTO runs (profile_key, started_at, params_json, quota_cost) VALUES (?,?,?,?)",
+        (profile_key, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+         json.dumps(params), quota_cost),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def finish_run(conn, run_id, status="complete"):
+    conn.execute(
+        "UPDATE runs SET finished_at = ?, status = ? WHERE run_id = ?",
+        (datetime.now(timezone.utc).isoformat(timespec="seconds"), status, run_id),
+    )
+    conn.commit()
+
+
+def ensure_profile(conn, profile_key, display_name, platform="youtube"):
+    conn.execute(
+        "INSERT OR IGNORE INTO profiles (profile_key, display_name, platform) VALUES (?,?,?)",
+        (profile_key, display_name, platform),
+    )
+    conn.commit()
+
+
+def save_results(conn, run_id, df):
+    """Persist one run's results: videos (from df.attrs["video_meta"]) and
+    per-video snapshots (scores exactly as computed — never recomputed here).
+    Likes/comments are stored as NULL: the app does not collect them."""
+    meta = {}
+    for m in getattr(df, "attrs", {}).get("video_meta", []):
+        meta[m["video_id"]] = m
+        conn.execute(
+            """INSERT INTO videos (video_id, channel_id, channel_title, title,
+                   description_snippet, published_at, thumbnail_url,
+                   duration_seconds, width, height, format_class,
+                   first_seen_run, last_seen_run)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(video_id) DO UPDATE SET
+                   last_seen_run = excluded.last_seen_run,
+                   duration_seconds = excluded.duration_seconds,
+                   width = excluded.width, height = excluded.height,
+                   format_class = excluded.format_class""",
+            (m["video_id"], m.get("channel_id"), m.get("channel_title"),
+             m.get("title"), m.get("description_snippet"), m.get("published_at"),
+             m.get("thumbnail_url"), m.get("duration_seconds"), m.get("width"),
+             m.get("height"), m.get("format_class"), run_id, run_id),
+        )
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for _, row in df.iterrows():
+        vid = row.get("Video ID")
+        conn.execute(
+            """INSERT OR REPLACE INTO video_snapshots
+               (run_id, video_id, captured_at, keyword, views, likes, comments,
+                subscribers, views_per_day, views_per_sub, viral_score,
+                viral_potential, opportunity_score, opportunity_label,
+                topic_competition)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (run_id, vid, now, row.get("Keyword"),
+             int(row["Views"]) if pd.notna(row.get("Views")) else None,
+             None, None,
+             int(row["Subscribers"]) if pd.notna(row.get("Subscribers")) else None,
+             float(row["Views/day"]) if pd.notna(row.get("Views/day")) else None,
+             float(row["Views/subscribers"]) if pd.notna(row.get("Views/subscribers")) else None,
+             float(row["Viral score"]) if pd.notna(row.get("Viral score")) else None,
+             int(row["Viral Potential Score"]) if pd.notna(row.get("Viral Potential Score")) else None,
+             int(row["Opportunity Score"]) if pd.notna(row.get("Opportunity Score")) else None,
+             row.get("Opportunity label"), row.get("Topic competition")),
+        )
+    conn.commit()

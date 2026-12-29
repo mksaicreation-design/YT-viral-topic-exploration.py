@@ -1,0 +1,166 @@
+# Phase A — implemented 29 Dec 2026 on branch work/phase-a.
+# NOTE: account_email fields from the preparation draft were removed
+# before commit — personal information is never committed to this
+# public repository. The app does not use them.
+# Multi-channel research profiles for Muhammad's channels and Pages.
+# Niches follow his LOCKED channel map (25 Dec 2026): The Curious Explorer is
+# science/space ONLY; ancient history belongs to Empires of Clay.
+# Only public channel IDs appear here. No keys, tokens or secrets — ever.
+
+defaults:
+  region: GB
+  language: en
+  days: 7
+  max_per_keyword: 10
+  min_views: 1000
+  max_subscribers: 3000        # outlier hunting, as in the current app
+  include_hidden_subscribers: false
+  daily_quota_cap: 9000        # of the free 10,000 units/day; headroom kept
+
+profiles:
+  curious-explorer:
+    display_name: "The Curious Explorer"
+    platform: youtube
+    channel_id: "UCxkv0n44HuitqTRMQeOereA"
+    niche: "Science, space, mysteries, invention, discovery, planets ONLY — no pure history"
+    enabled: true
+    formats: [long, short]
+    keywords:
+      - "space news this week"
+      - "NASA latest discoveries"
+      - "James Webb Space Telescope discoveries"
+      - "new exoplanets discovered"
+      - "black holes explained"
+      - "scientific mysteries of the universe"
+      - "solar system facts"
+      - "Mars exploration"
+    competitors: []            # Phase B fills this
+
+  mothers-wisdom:
+    display_name: "A Mother's Wisdom - A Golden Legacy"
+    platform: youtube
+    channel_id: "UCUX9o07sU2WqF3yAaaARmdQ"
+    niche: "English wise quotes, life lessons, wisdom — in memory of Muhammad's mother"
+    enabled: true
+    formats: [short]
+    keywords:
+      - "wise quotes about life"
+      - "mother wisdom quotes"
+      - "life lessons quotes"
+      - "inspirational wisdom shorts"
+    competitors: []
+
+  empires-of-clay:
+    display_name: "Empires of Clay"
+    platform: youtube
+    channel_id: "UCPcsJCuAe9oFeGhnl7-ubPA"
+    niche: "Ancient civilisations and history documentaries (Editorial Charter locked 25 Dec 2026)"
+    enabled: true
+    formats: [long, short]
+    keywords:
+      - "ancient civilizations discoveries"
+      - "lost cities history"
+      - "archaeological discoveries"
+      - "unsolved historical mysteries"
+      - "forgotten history"
+      - "ancient technology explained"
+    competitors: []
+
+  quest-storyvault:
+    display_name: "The Quest - A Storyvault"
+    platform: youtube
+    channel_id: "UC98XHTasH-U93lGtTY87uWg"
+    niche: "Original story series (Tangoo & Mangoo, The Red Signal) — all-dialogue, movie style"
+    enabled: true
+    formats: [long, short]
+    keywords:
+      - "animated story series"
+      - "folk tale animated series"
+      - "sci-fi short series"
+    competitors: []
+
+  claws-and-collars:
+    display_name: "Claws & Collars"
+    platform: youtube
+    channel_id: null           # PENDING: obtained in the combined Studio session (D6)
+    niche: "Funny pets, real pet news, silent fictional animal comedy"
+    enabled: false             # stays off until the channel ID is confirmed
+    formats: [short]
+    keywords:
+      - "funny pet videos"
+      - "funny cat and dog videos"
+      - "pet news stories"
+    competitors: []
+
+  pawnwhisk:
+    display_name: "PawNwhisk"
+    platform: youtube
+    channel_id: "UCSVtjSAmchfGoZgMKuDtl9w"
+    niche: "Pet science, animal behaviour, surprising facts, practical care"
+    enabled: true
+    formats: [short]
+    keywords:
+      - "cat behavior explained"
+      - "dog facts"
+      - "animal intelligence"
+      - "pet care tips"
+    competitors: []
+
+  ai-foundation-hub:
+    display_name: "AI Foundation Hub"
+    platform: youtube
+    channel_id: "UCL35OTaDxGCbSbWxyMcDJKA"
+    niche: "Free AI tool tutorials with real on-screen demonstration, one tool at a time"
+    enabled: true
+    formats: [long, short]
+    keywords:
+      - "latest AI tools"
+      - "AI tools for creators"
+      - "artificial intelligence news"
+      - "AI explained"
+    competitors: []
+
+  # Facebook Pages — placeholders so the profile model is multi-platform from
+  # day one. Research mode is first-party import only (Phase C); disabled in
+  # Phase A. Public competitor Page data is restricted by Meta.
+  fb-claws-and-collars:
+    display_name: "Claws & Collars (Facebook Page)"
+    platform: facebook
+    page_id: "1341329995730890"
+    niche: "Pet entertainment"
+    enabled: false
+    research_mode: first_party_import
+  fb-aaghionline:
+    display_name: "Aaghionline (Facebook Page)"
+    platform: facebook
+    page_id: "103383494714955"
+    niche: "Verified news (English + Urdu)"
+    enabled: false
+    research_mode: first_party_import
+  fb-curious-explorer:
+    display_name: "Curious Explorer (Facebook Page)"
+    platform: facebook
+    page_id: "1191497620721011"
+    niche: "Science and space (same locked niche as the YouTube channel)"
+    enabled: false
+    research_mode: first_party_import
+  fb-screen-gremlin:
+    display_name: "Screen Gremlin (Facebook Page)"
+    platform: facebook
+    page_id: "1199912663214916"
+    niche: "Family challenges and fun Reels"
+    enabled: false
+    research_mode: first_party_import
+  fb-ai-foundation-hub:
+    display_name: "AI Foundation Hub (Facebook Page)"
+    platform: facebook
+    page_id: "1411234465399593"
+    niche: "AI tutorials + Urdu motivational"
+    enabled: false
+    research_mode: first_party_import
+
+# The six original app categories are preserved as keyword presets inside the
+# profiles above (Space & Science -> curious-explorer + empires-of-clay split
+# by locked niche; Pets & Animals -> claws-and-collars + pawnwhisk split;
+# AI & Technology -> ai-foundation-hub). "Reddit Relationship Stories" is NOT
+# carried into any profile: it matches none of Muhammad's channels.
