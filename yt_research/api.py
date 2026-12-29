@@ -15,8 +15,15 @@ CHANNELS_URL = f"{API_BASE}/channels"
 def api_get(url, params):
     try:
         response = requests.get(url, params=params, timeout=25)
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Network request failed: {exc}") from exc
+    except requests.RequestException:
+        # Phase 2.2 (P1): never interpolate the raw exception — requests
+        # exception text can embed the full request URL, which carries the
+        # API key as a query parameter. Sanitised message only, and the
+        # chained context is suppressed for the same reason.
+        raise RuntimeError(
+            "Network request failed: the YouTube API could not be reached. "
+            "Check the connection and try again."
+        ) from None
     try:
         data = response.json()
     except ValueError as exc:
@@ -25,11 +32,6 @@ def api_get(url, params):
         err = data.get("error", {}).get("message", f"HTTP {response.status_code}")
         raise RuntimeError(err)
     return data
-
-def chunks(items, size=50):
-    for i in range(0, len(items), size):
-        yield items[i:i + size]
-
 
 def chunks(items, size=50):
     for i in range(0, len(items), size):
