@@ -7,6 +7,7 @@ import streamlit as st
 from yt_research import db as research_db
 from yt_research.profiles import load_category_map
 from yt_research.quota import QuotaGuard, check_run_allowed, estimate_run_cost
+from yt_research.diagnostic import check_api_connection
 from yt_research.research import fetch_research
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
@@ -29,6 +30,22 @@ with st.sidebar:
         type="password",
         help="Your key is used for API requests. Do not publish it in your repository.",
     )
+    # Phase 2.3 (P4): one-unit connectivity diagnostic. Uses the key from
+    # the existing Secrets-driven field above; the request goes through
+    # the fail-closed quota gate and is recorded in the quota ledger.
+    if st.button("🔌 Test API connection (1 unit)"):
+        if not api_key.strip():
+            st.error("Enter a YouTube Data API v3 key in the sidebar first.")
+        else:
+            try:
+                _diag_conn = research_db.connect()
+            except Exception:
+                _diag_conn = None
+            _diag_ok, _diag_msg, _diag_channel = check_api_connection(api_key.strip(), _diag_conn)
+            if _diag_ok:
+                st.success(f"API connection OK — YouTube returned channel ID {_diag_channel}. The diagnostic cost 1 quota unit.")
+            else:
+                st.error(_diag_msg)
     days = st.slider("Published within the last (days)", 1, 30, 7)
     max_per_keyword = st.slider("Results per keyword", 5, 50, 10, step=5)
     subscriber_limit_mode = st.radio(
