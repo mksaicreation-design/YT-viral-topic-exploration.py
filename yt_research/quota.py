@@ -65,3 +65,29 @@ class QuotaGuard:
             (day, units, self.cap),
         )
         self.conn.commit()
+
+
+def check_run_allowed(conn, estimated_cost: int) -> tuple[bool, str]:
+    """Fail-closed quota gate (Phase 2.2, P2).
+
+    Returns (allowed, message). ANY failure to verify today's quota —
+    no connection, an unreadable ledger, a guard error — BLOCKS the run.
+    Quota protection must never silently disable itself: the Phase A
+    wiring of this check failed open, so a broken local database quietly
+    removed all quota protection from subsequent runs.
+    """
+    if conn is None:
+        return False, (
+            "Quota guard unavailable: the local quota database could not be "
+            "opened, so this run is blocked to protect your daily YouTube "
+            "API quota. Restart the app, or remove a corrupt research.db "
+            "file, then try again."
+        )
+    try:
+        return QuotaGuard(conn).check(estimated_cost)
+    except Exception:
+        return False, (
+            "Quota guard unavailable: today's quota usage could not be "
+            "verified, so this run is blocked to protect your daily "
+            "YouTube API quota."
+        )

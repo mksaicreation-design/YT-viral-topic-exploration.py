@@ -6,7 +6,7 @@ import streamlit as st
 
 from yt_research import db as research_db
 from yt_research.profiles import load_category_map
-from yt_research.quota import QuotaGuard, estimate_run_cost
+from yt_research.quota import QuotaGuard, check_run_allowed, estimate_run_cost
 from yt_research.research import fetch_research
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
@@ -117,9 +117,17 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
         try:
             _quota_conn = research_db.connect()
             _quota_guard = QuotaGuard(_quota_conn)
-            _allowed, _quota_msg = _quota_guard.check(estimated_cost)
         except Exception:
-            _allowed, _quota_msg = True, ""  # the guard must never break the app
+            _quota_conn, _quota_guard = None, None
+        # Phase 2.2 (P6): read-only daily quota usage display.
+        if _quota_guard is not None:
+            try:
+                st.caption(f"Daily quota usage: {_quota_guard.used_today()} of {_quota_guard.cap} units used today (Pacific day).")
+            except Exception:
+                st.caption("Daily quota usage: unavailable.")
+        # Phase 2.2 (P2): fail-closed gate — if quota cannot be verified,
+        # the run is blocked. The guard must never silently disable itself.
+        _allowed, _quota_msg = check_run_allowed(_quota_conn, estimated_cost)
         if not _allowed:
             st.error(_quota_msg)
         else:
@@ -161,8 +169,10 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
             except RuntimeError as exc:
                 st.error(f"YouTube API error: {exc}")
                 st.caption("Check that YouTube Data API v3 is enabled, the key is valid, and your Google Cloud project has quota remaining.")
-            except Exception as exc:
-                st.error(f"Unexpected error: {exc}")
+            except Exception:
+                # Phase 2.2 (P1): generic message only — a raw exception can
+                # embed the request URL, which carries the API key.
+                st.error("Unexpected error: the run stopped safely and no results were changed. If it repeats, note the steps taken and report it.")
 
 results = st.session_state.get("viral_results")
 if isinstance(results, pd.DataFrame) and not results.empty:
