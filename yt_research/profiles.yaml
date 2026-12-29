@@ -82,9 +82,9 @@ profiles:
   claws-and-collars:
     display_name: "Claws & Collars"
     platform: youtube
-    channel_id: null           # PENDING: obtained in the combined Studio session (D6)
+    channel_id: "UCvfGvNnqZCV8UI812bnSYFQ"  # confirmed in YouTube Studio, 29 Dec 2026
     niche: "Funny pets, real pet news, silent fictional animal comedy"
-    enabled: false             # stays off until the channel ID is confirmed
+    enabled: true              # enabled 29 Dec 2026, on the confirmed channel ID above
     formats: [short]
     keywords:
       - "funny pet videos"
