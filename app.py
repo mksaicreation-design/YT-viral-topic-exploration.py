@@ -1,49 +1,21 @@
-import os
 import hashlib
-from datetime import datetime, timedelta, timezone
+import os
 
 import pandas as pd
-import requests
 import streamlit as st
 
-API_BASE = "https://www.googleapis.com/youtube/v3"
-SEARCH_URL = f"{API_BASE}/search"
-VIDEOS_URL = f"{API_BASE}/videos"
-CHANNELS_URL = f"{API_BASE}/channels"
+from yt_research import db as research_db
+from yt_research.profiles import load_category_map
+from yt_research.quota import QuotaGuard, estimate_run_cost
+from yt_research.research import fetch_research
 
-CATEGORY_KEYWORDS = {
-    "Space & Science": [
-        "NASA latest discoveries", "Mars exploration", "James Webb Space Telescope discoveries",
-        "black holes explained", "alien life scientific evidence", "space mysteries documentary",
-        "new exoplanets discovered", "solar system facts", "neutron stars explained",
-        "space news this week", "dark matter explained", "astronomy discoveries",
-        "Mars rover discoveries", "habitable planets", "universe mysteries",
-        "NASA Artemis mission", "space documentary", "scientific mysteries of the universe",
-    ],
-    "History & Mystery": [
-        "unsolved historical mysteries", "ancient civilizations discoveries", "lost cities history",
-        "archaeological discoveries", "historical mysteries documentary", "forgotten history",
-        "mysterious events in history", "ancient technology explained",
-    ],
-    "AI & Technology": [
-        "latest AI tools", "artificial intelligence news", "new technology discoveries",
-        "AI explained", "future technology documentary", "robotics breakthroughs",
-        "AI tools for creators", "technology trends",
-    ],
-    "Pets & Animals": [
-        "dog facts", "cat behavior explained", "rare animal discoveries",
-        "amazing wildlife documentary", "pet care tips", "animal mysteries",
-        "funny pet videos", "animal intelligence",
-    ],
-    "YouTube Shorts Trends": [
-        "viral science shorts", "space facts shorts", "amazing facts shorts",
-        "history facts shorts", "animal shorts", "technology shorts",
-    ],
-    "Reddit Relationship Stories": [
-        "Reddit relationship stories", "Reddit cheating story", "AITA relationship update",
-        "surviving infidelity story", "relationship advice Reddit", "marriage story Reddit",
-    ],
-}
+# Phase A (29 Dec 2026): the research logic lives in the yt_research package
+# (api / scoring / research / duration / profiles / db / quota). Scoring
+# formulas are unchanged — see yt_research/scoring.py and
+# tests/test_scoring_parity.py. The original single-file app is preserved
+# unchanged as app_legacy.py. Categories are driven by profiles.yaml, with
+# the original six categories as fallback (yt_research/profiles.py).
+_CATEGORY_NAMES, CATEGORY_KEYWORDS, _PROFILE_KEYS, _DEFAULT_CATEGORY = load_category_map()
 
 st.set_page_config(page_title="YouTube Viral Topics Tool", page_icon="📈", layout="wide")
 st.title("📈 YouTube Viral Topics Research Tool")
@@ -107,8 +79,8 @@ with st.sidebar:
     language = st.selectbox("Search language", ["Any", "English"])
 
 st.subheader("1. Choose a topic category")
-categories = list(CATEGORY_KEYWORDS.keys())
-selected_category = st.selectbox("Topic Category", categories, index=categories.index("Space & Science"))
+categories = _CATEGORY_NAMES
+selected_category = st.selectbox("Topic Category", categories, index=categories.index(_DEFAULT_CATEGORY))
 
 # When category changes, refresh the editable keyword text area with that category's defaults.
 if "keyword_category" not in st.session_state:
@@ -131,167 +103,77 @@ keywords = list(dict.fromkeys([x.strip() for x in st.session_state.keyword_text.
 st.subheader("2. Search and analyse")
 st.write(f"Selected category: **{selected_category}** · Keywords: **{len(keywords)}**")
 
-def api_get(url, params):
-    try:
-        response = requests.get(url, params=params, timeout=25)
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Network request failed: {exc}") from exc
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise RuntimeError(f"YouTube API returned a non-JSON response (HTTP {response.status_code}).") from exc
-    if response.status_code >= 400 or "error" in data:
-        err = data.get("error", {}).get("message", f"HTTP {response.status_code}")
-        raise RuntimeError(err)
-    return data
-
-def chunks(items, size=50):
-    for i in range(0, len(items), size):
-        yield items[i:i + size]
-
-def fetch_research(api_key, keywords, days, max_per_keyword, max_subscribers, min_views, region_code, language, include_hidden_subscribers):
-    published_after = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds").replace("+00:00", "Z")
-    raw_videos = {}
-    progress = st.progress(0, text="Preparing searches…")
-    status = st.empty()
-    total = max(len(keywords), 1)
-
-    for idx, keyword in enumerate(keywords, start=1):
-        status.write(f"Searching {idx}/{total}: **{keyword}**")
-        params = {
-            "part": "snippet", "q": keyword, "type": "video", "order": "viewCount",
-            "publishedAfter": published_after, "maxResults": max_per_keyword, "key": api_key,
-        }
-        if region_code:
-            params["regionCode"] = region_code
-        if language == "English":
-            params["relevanceLanguage"] = "en"
-        data = api_get(SEARCH_URL, params)
-        for item in data.get("items", []):
-            vid = item.get("id", {}).get("videoId")
-            snippet = item.get("snippet", {})
-            if vid and vid not in raw_videos:
-                raw_videos[vid] = {
-                    "video_id": vid, "title": snippet.get("title", ""),
-                    "description": snippet.get("description", "")[:300],
-                    "channel_id": snippet.get("channelId", ""),
-                    "channel_title": snippet.get("channelTitle", ""),
-                    "published_at": snippet.get("publishedAt", ""),
-                    "keyword": keyword,
-                    "thumbnail": snippet.get("thumbnails", {}).get("medium", {}).get("url", ""),
-                }
-        progress.progress(idx / total, text=f"Completed {idx}/{total} keyword searches")
-
-    progress.empty()
-    status.empty()
-    if not raw_videos:
-        return pd.DataFrame()
-
-    videos = list(raw_videos.values())
-    video_stats = {}
-    for group in chunks([v["video_id"] for v in videos], 50):
-        data = api_get(VIDEOS_URL, {"part": "statistics,contentDetails,snippet", "id": ",".join(group), "key": api_key})
-        for item in data.get("items", []):
-            video_stats[item["id"]] = item
-
-    channel_ids = list(dict.fromkeys(v["channel_id"] for v in videos if v["channel_id"]))
-    channel_stats = {}
-    for group in chunks(channel_ids, 50):
-        data = api_get(CHANNELS_URL, {"part": "statistics,snippet", "id": ",".join(group), "key": api_key})
-        for item in data.get("items", []):
-            channel_stats[item["id"]] = item
-
-    now = datetime.now(timezone.utc)
-    rows = []
-    for v in videos:
-        vs = video_stats.get(v["video_id"], {})
-        cs = channel_stats.get(v["channel_id"], {})
-        stats = vs.get("statistics", {})
-        cstats = cs.get("statistics", {})
-        views = int(stats.get("viewCount", 0) or 0)
-        hidden = cstats.get("hiddenSubscriberCount") is True
-        subscribers = None if hidden or "subscriberCount" not in cstats else int(cstats.get("subscriberCount", 0) or 0)
-        try:
-            pub_dt = datetime.fromisoformat(v["published_at"].replace("Z", "+00:00"))
-            age_days = max((now - pub_dt).total_seconds() / 86400, 1 / 24)
-        except (ValueError, TypeError):
-            pub_dt, age_days = None, float(days)
-        views_per_day = views / age_days
-        ratio = (views / subscribers) if subscribers and subscribers > 0 else None
-        viral_score = round((views_per_day ** 0.55) * (max(ratio or 0, 0) + 1) ** 0.35, 2)
-        rows.append({
-            "Title": v["title"], "Channel": v["channel_title"],
-            "Published": pub_dt.strftime("%Y-%m-%d %H:%M UTC") if pub_dt else v["published_at"],
-            "Age (days)": round(age_days, 2), "Views": views,
-            "Views/day": round(views_per_day, 1), "Subscribers": subscribers,
-            "Views/subscribers": round(ratio, 2) if ratio is not None else None,
-            "Viral score": viral_score, "Category": selected_category,
-            "Keyword": v["keyword"], "URL": f"https://www.youtube.com/watch?v={v['video_id']}",
-            "Description": v["description"], "Thumbnail": v["thumbnail"], "Video ID": v["video_id"],
-        })
-    df = pd.DataFrame(rows).drop_duplicates(subset=["Video ID"])
-    if max_subscribers > 0:
-        # Hidden subscriber counts cannot be verified against a numeric limit.
-        df = df[df["Subscribers"].notna() & (df["Subscribers"] < max_subscribers)]
-    elif not include_hidden_subscribers:
-        # With no numeric limit, the user can still choose to exclude hidden counts.
-        df = df[df["Subscribers"].notna()]
-    df = df[df["Views"] >= min_views].copy()
-    if df.empty:
-        return df
-
-    # Relative heuristics calculated only among the videos returned by this search.
-    views_day_pct = df["Views/day"].rank(pct=True).fillna(0)
-    ratio_pct = df["Views/subscribers"].rank(pct=True).fillna(0.5)
-    freshness_pct = (1 - df["Age (days)"].rank(pct=True)).fillna(0)
-    df["Viral Potential Score"] = (
-        100 * (0.50 * views_day_pct + 0.35 * ratio_pct + 0.15 * freshness_pct)
-    ).round().astype(int)
-
-    # Competition proxy: number of candidate videos associated with each keyword.
-    keyword_counts = df.groupby("Keyword")["Video ID"].transform("count")
-    df["Observed topic results"] = keyword_counts.astype(int)
-    count_rank = keyword_counts.rank(pct=True)
-    df["Topic competition"] = count_rank.map(
-        lambda p: "Low" if p <= 1/3 else ("Medium" if p <= 2/3 else "High")
-    )
-    df["Opportunity Score"] = (
-        100 * (0.65 * (df["Viral Potential Score"] / 100) + 0.35 * (1 - count_rank))
-    ).round().astype(int)
-    df["Opportunity label"] = df["Opportunity Score"].map(
-        lambda score: "Strong opportunity" if score >= 70
-        else ("Worth testing" if score >= 45 else "Lower signal / review carefully")
-    )
-    return df
-
 if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_width=True):
     if not api_key.strip():
         st.error("Enter a YouTube Data API v3 key in the sidebar first.")
     elif not keywords:
         st.error("Add at least one keyword.")
     else:
+        # Phase A: quota estimate + guard run BEFORE any API call is made.
+        estimated_cost = estimate_run_cost(len(keywords), max_per_keyword)
+        st.caption(f"Estimated YouTube API cost for this run: ~{estimated_cost} units (free daily quota: 10,000; guard cap: 9,000).")
+        _quota_conn = None
+        _quota_guard = None
         try:
-            with st.spinner("Collecting YouTube video and channel data…"):
-                result_df = fetch_research(
-                    api_key.strip(), keywords, days, max_per_keyword, int(max_subscribers),
-                    int(min_views), region_codes[region], language, include_hidden_subscribers
-                )
-            st.session_state["viral_results"] = result_df
-            st.session_state["viral_category"] = selected_category
-            if result_df.empty:
-                st.warning("No videos matched these filters. Try a longer date range, lower minimum views, or broader keywords.")
-            else:
-                st.success(f"Found {len(result_df):,} matching videos for {selected_category}.")
-        except RuntimeError as exc:
-            st.error(f"YouTube API error: {exc}")
-            st.caption("Check that YouTube Data API v3 is enabled, the key is valid, and your Google Cloud project has quota remaining.")
-        except Exception as exc:
-            st.error(f"Unexpected error: {exc}")
+            _quota_conn = research_db.connect()
+            _quota_guard = QuotaGuard(_quota_conn)
+            _allowed, _quota_msg = _quota_guard.check(estimated_cost)
+        except Exception:
+            _allowed, _quota_msg = True, ""  # the guard must never break the app
+        if not _allowed:
+            st.error(_quota_msg)
+        else:
+            try:
+                with st.spinner("Collecting YouTube video and channel data…"):
+                    result_df = fetch_research(
+                        api_key.strip(), keywords, days, max_per_keyword, int(max_subscribers),
+                        int(min_views), region_codes[region], language, include_hidden_subscribers,
+                        category=selected_category
+                    )
+                st.session_state["viral_results"] = result_df
+                st.session_state["viral_category"] = selected_category
+                if result_df.empty:
+                    st.warning("No videos matched these filters. Try a longer date range, lower minimum views, or broader keywords.")
+                else:
+                    st.success(f"Found {len(result_df):,} matching videos for {selected_category}.")
+                    # Phase A (additive only): record the quota spend and
+                    # persist the results to SQLite. Storage must never
+                    # break the app, so failures here are swallowed.
+                    try:
+                        if _quota_guard is not None:
+                            _quota_guard.record(estimated_cost)
+                        if _quota_conn is not None:
+                            _profile_key = _PROFILE_KEYS.get(selected_category) or (
+                                "legacy-" + selected_category.lower().replace(" ", "-").replace("&", "and"))
+                            research_db.ensure_profile(_quota_conn, _profile_key, selected_category)
+                            _run_id = research_db.start_run(
+                                _quota_conn, _profile_key,
+                                {"days": days, "max_per_keyword": max_per_keyword,
+                                 "max_subscribers": int(max_subscribers),
+                                 "min_views": int(min_views), "region": region,
+                                 "language": language,
+                                 "include_hidden_subscribers": include_hidden_subscribers},
+                                estimated_cost)
+                            research_db.save_results(_quota_conn, _run_id, result_df)
+                            research_db.finish_run(_quota_conn, _run_id)
+                    except Exception:
+                        pass
+            except RuntimeError as exc:
+                st.error(f"YouTube API error: {exc}")
+                st.caption("Check that YouTube Data API v3 is enabled, the key is valid, and your Google Cloud project has quota remaining.")
+            except Exception as exc:
+                st.error(f"Unexpected error: {exc}")
 
 results = st.session_state.get("viral_results")
 if isinstance(results, pd.DataFrame) and not results.empty:
     st.divider()
     st.subheader(f"Results: {st.session_state.get('viral_category', selected_category)}")
+    format_choice = st.selectbox(
+        "Format",
+        ["All formats", "Shorts", "Long", "Unknown"],
+        help="Shorts: up to 180 seconds AND vertical/square format. "
+             "Videos whose format cannot be determined are listed as Unknown.",
+    )
     sort_by = st.selectbox(
         "Sort results by",
         ["Opportunity Score", "Viral Potential Score", "Viral score", "Views", "Views/day", "Views/subscribers", "Newest"],
@@ -304,7 +186,10 @@ if isinstance(results, pd.DataFrame) and not results.empty:
         "Newest": ("Published", False),
     }
     col, asc = sort_map[sort_by]
-    shown = results.sort_values(col, ascending=asc, na_position="last").reset_index(drop=True)
+    _filtered = results
+    if format_choice != "All formats" and "Format" in results.columns:
+        _filtered = results[results["Format"] == {"Shorts": "short", "Long": "long", "Unknown": "unknown"}[format_choice]]
+    shown = _filtered.sort_values(col, ascending=asc, na_position="last").reset_index(drop=True)
     a, b, c, d = st.columns(4)
     a.metric("Videos", f"{len(shown):,}")
     b.metric("Total views", f"{int(shown['Views'].sum()):,}")

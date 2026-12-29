@@ -1,0 +1,6 @@
+# Phase A — never commit data, secrets or local state
+research.db
+.env
+.streamlit/secrets.toml
+__pycache__/
+*.pyc
