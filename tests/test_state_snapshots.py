@@ -74,12 +74,15 @@ def _seeded(tmp, name="source.db"):
 
 
 def test_coverage_manifest():
+    # Phase 2.6c extended the set with jobs + job_executions (in
+    # dependency order, last); the exclusions are unchanged.
     assert ss.TABLES == ("runs", "videos", "video_snapshots", "competitor_channels",
-                         "competitor_snapshots", "competitor_videos", "quota_ledger")
+                         "competitor_snapshots", "competitor_videos", "quota_ledger",
+                         "jobs", "job_executions")
     for excluded in ("fb_pages", "fb_imports", "fb_posts", "fb_post_snapshots", "profiles"):
         assert excluded not in ss.TABLES
     assert ss.SNAPSHOT_FILES[-1] == "manifest.json"
-    assert len(ss.SNAPSHOT_FILES) == 8
+    assert len(ss.SNAPSHOT_FILES) == 10
 
 
 def test_roundtrip_full():

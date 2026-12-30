@@ -85,10 +85,10 @@ def test_multi_file_state_roundtrip_via_store():
     store = ss.make_store("o", "private-repo", TOKEN, transport=fake)
     assert store.base_path == "state-snapshots"
     assert store.snapshot_files == ss.SNAPSHOT_FILES
-    assert len(store.snapshot_files) == 8  # seven tables + manifest
+    assert len(store.snapshot_files) == 10  # nine tables + manifest (2.6c)
     written = store.save_snapshot("state-000001", _state_files())
     assert written[-1] == "manifest.json"  # manifest still written LAST
-    assert len(written) == 8
+    assert len(written) == 10
     assert "state-snapshots/state-000001/quota_ledger.json" in fake.files
     assert all("App state snapshot" in m for m in fake.messages)
     loaded = store.load_snapshot("state-000001")

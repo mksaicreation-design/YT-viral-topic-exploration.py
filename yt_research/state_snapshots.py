@@ -50,6 +50,11 @@ TABLES = (
     "competitor_snapshots",
     "competitor_videos",
     "quota_ledger",
+    # Phase 2.6c: job definitions and their execution ledger. jobs
+    # references profiles (seeded from profiles.yaml, never snapshotted);
+    # job_executions references jobs and runs, so both come last.
+    "jobs",
+    "job_executions",
 )
 
 SNAPSHOT_FILES = tuple(f"{table}.json" for table in TABLES) + ("manifest.json",)
@@ -128,11 +133,18 @@ def parse_state_snapshot(files):
             f"Incompatible snapshot schema: {manifest.get('schema')!r} "
             f"(expected {SNAPSHOT_SCHEMA!r}).")
     tables_meta = manifest.get("tables")
-    if not isinstance(tables_meta, dict) or set(tables_meta) != set(TABLES):
-        raise ValueError("Snapshot manifest does not cover exactly the expected tables.")
+    if not isinstance(tables_meta, dict) or not set(tables_meta) <= set(TABLES):
+        raise ValueError("Snapshot manifest names tables outside the expected set.")
     data = {}
     total = 0
     for table in TABLES:
+        if table not in tables_meta:
+            # Subset tolerance (Phase 2.6c): a snapshot written before a
+            # table existed does not carry it; the table restores empty.
+            # Every file the manifest DOES name is still fully verified
+            # below — tolerance never weakens integrity checks.
+            data[table] = []
+            continue
         meta = tables_meta[table]
         filename = meta.get("file")
         if filename not in files:
