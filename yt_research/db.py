@@ -421,6 +421,57 @@ def upsert_fb_post(conn, record):
     return cursor.rowcount > 0
 
 
+def find_fb_import(conn, source, filename):
+    """The import_id of a recorded import with this (source, filename),
+    or None. Restore provenance labels ('github:<snapshot name>') make
+    this the idempotency check for snapshot restoration."""
+    row = conn.execute(
+        "SELECT import_id FROM fb_imports WHERE source=? AND filename=?"
+        " ORDER BY import_id LIMIT 1", (source, filename)).fetchone()
+    return row[0] if row else None
+
+
+def restore_fb_records(conn, records, page_label, filename_label,
+                       source="snapshot-restore"):
+    """Persist one restored snapshot ATOMICALLY: the import-history row,
+    the post-registry rows and the per-post metric snapshots are written
+    in a single transaction, so a failure part-way rolls the whole
+    snapshot back and leaves no partial restore behind. (The individual
+    helpers commit per call, so this function performs the same writes
+    inside one transaction instead of composing them.)
+    Returns (import_id, added, duplicates)."""
+    added = 0
+    duplicates = 0
+    with conn:
+        cursor = conn.execute(
+            "INSERT INTO fb_imports (page_id, source, filename, imported_at,"
+            " records_imported, duplicates, rejected, status, warnings)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (page_label, source, filename_label, _utc_now(), len(records),
+             0, 0, "complete", _json.dumps([])))
+        import_id = cursor.lastrowid
+        for record in records:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO fb_posts (post_id, page_id, created_time, post_type, title, permalink)"
+                " VALUES (?,?,?,?,?,?)",
+                (record["post_id"], record["page_id"], record.get("created_time"),
+                 record.get("post_type"), record.get("title"), record.get("permalink")))
+            if cur.rowcount > 0:
+                added += 1
+            else:
+                duplicates += 1
+            conn.execute(
+                "INSERT OR REPLACE INTO fb_post_snapshots"
+                " (import_id, post_id, captured_at, reach, impressions, reactions, comments, shares, video_views)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (import_id, record["post_id"], _utc_now(), record.get("reach"),
+                 record.get("impressions"), record.get("reactions"), record.get("comments"),
+                 record.get("shares"), record.get("video_views")))
+        conn.execute("UPDATE fb_imports SET duplicates=? WHERE import_id=?",
+                     (duplicates, import_id))
+    return import_id, added, duplicates
+
+
 def save_fb_snapshot_row(conn, import_id, record):
     conn.execute(
         "INSERT OR REPLACE INTO fb_post_snapshots"
