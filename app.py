@@ -7,6 +7,7 @@ import streamlit as st
 
 from yt_research import db as research_db
 from yt_research.profiles import (
+    _load_profiles,
     language_label_for,
     load_category_map,
     load_defaults,
@@ -21,6 +22,15 @@ from yt_research.news_lane import (
     expand_selection,
     merge_cycle_frames,
     panel_for_date,
+)
+from yt_research.competitors import (
+    channel_summary,
+    compare_snapshots,
+    estimate_competitor_cost,
+    gap_topics,
+    resolve_handle,
+    run_competitor_cycle,
+    to_csv_text,
 )
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
@@ -40,11 +50,13 @@ with st.sidebar:
     # News Lane (design approved 30 Dec 2026): a separate discovery mode
     # with regional passes, two-tier output and its own controls below.
     research_mode = st.radio(
-        "Research mode", ["Standard", "News lane"], horizontal=True,
+        "Research mode", ["Standard", "News lane", "Competitor"], horizontal=True,
         help="Standard: one scoped search with the subscriber limit. "
              "News lane: regional discovery passes (GB / US / Europe panels), "
              "no subscriber cap, results separated into story signals and "
-             "production candidates.",
+             "production candidates. "
+             "Competitor: watchlist channel analysis via uploads playlists "
+             "(no search calls), benchmarked against your own channel.",
     )
     api_key = st.text_input(
         "YouTube Data API v3 key",
@@ -140,7 +152,7 @@ with st.sidebar:
             index=_language_options.index(_language_default) if _language_default in _language_options else 0,
         )
 
-    else:
+    elif research_mode == "News lane":
         st.markdown("**News lane regions**")
         _nl_gb = st.checkbox("United Kingdom (GB)", value=True)
         _nl_us = st.checkbox("United States (US)", value=False)
@@ -167,10 +179,90 @@ with st.sidebar:
             f"Countries this cycle: {', '.join(_nl_countries) if _nl_countries else 'none selected'}. "
             "Standard news configuration: 3 days, minimum views 100."
         )
+    else:
+        # Phase 2.4 — Competitor mode: watchlist management for the
+        # profile chosen in step 1 (its key comes from the category map).
+        _comp_category = st.session_state.get("category_select", _DEFAULT_CATEGORY)
+        _comp_key = _PROFILE_KEYS.get(_comp_category) or (
+            "legacy-" + _comp_category.lower().replace(" ", "-").replace("&", "and"))
+        _comp_profile = next((p for p in _load_profiles() if p.get("key") == _comp_key), {})
+        _comp_target_id = _comp_profile.get("channel_id")
+        max_subscribers = 0
+        include_hidden_subscribers = True
+        region = "Competitor"
+        language = "English"
+        min_views = 0
+        _comp_watchlist = []
+        _comp_conn = None
+        try:
+            _comp_conn = research_db.connect()
+            research_db.ensure_profile(_comp_conn, _comp_key, _comp_category)
+            _comp_watchlist = research_db.list_competitors(_comp_conn, _comp_key)
+        except Exception:
+            _comp_conn = None
+        st.markdown(f"**Competitor watchlist — {_comp_category}**")
+        if _comp_conn is None:
+            st.caption("Watchlist storage is unavailable right now; competitor cycles are disabled.")
+        else:
+            if not _comp_watchlist:
+                st.caption("No competitors tracked yet. Add channels below.")
+            for _entry in _comp_watchlist:
+                _cols = st.columns([4, 1])
+                _cols[0].caption(f"{_entry.get('name') or _entry['channel_id']} · via {_entry.get('source') or 'manual'}")
+                if _cols[1].button("Remove", key=f"rm_{_entry['channel_id']}"):
+                    research_db.remove_competitor(_comp_conn, _comp_key, _entry["channel_id"])
+                    st.rerun()
+            _new_comp = st.text_input("Add competitor (channel ID or @handle)", key="comp_add_input")
+            if st.button("Add competitor") and _new_comp.strip():
+                _value = _new_comp.strip()
+                try:
+                    if _value.startswith("@"):
+                        _allowed_add, _add_msg = check_run_allowed(_comp_conn, 1)
+                        if not _allowed_add:
+                            st.error(_add_msg)
+                        else:
+                            _cid, _cname = resolve_handle(api_key.strip(), _value)
+                            QuotaGuard(_comp_conn).record(1)
+                            research_db.add_competitor(_comp_conn, _comp_key, _cid, _cname, source="manual-handle")
+                            st.rerun()
+                    else:
+                        research_db.add_competitor(_comp_conn, _comp_key, _value, None, source="manual-id")
+                        st.rerun()
+                except RuntimeError as exc:
+                    st.error(f"YouTube API error: {exc}")
+                except Exception:
+                    st.error("Could not add that competitor. Check the ID or handle and try again.")
+            _res = st.session_state.get("viral_results")
+            _meta = getattr(_res, "attrs", {}).get("video_meta", []) if _res is not None else []
+            _found = {}
+            for _m in _meta:
+                if _m.get("channel_id"):
+                    _found[_m["channel_id"]] = _m.get("channel_title", _m["channel_id"])
+            _found = {cid: nm for cid, nm in _found.items()
+                      if cid != _comp_target_id and cid not in {e["channel_id"] for e in _comp_watchlist}}
+            if _found:
+                _picked = st.multiselect(
+                    "Add channels discovered in your latest research results",
+                    options=list(_found.keys()), format_func=lambda cid: _found[cid])
+                if _picked and st.button("Add selected from results"):
+                    for _cid in _picked:
+                        research_db.add_competitor(_comp_conn, _comp_key, _cid, _found[_cid], source="research-results")
+                    st.rerun()
+            try:
+                _comp_conn.close()
+            except Exception:
+                pass
+        _comp_videos_per = st.number_input("Recent videos per channel", min_value=5, max_value=200, value=50, step=5)
+        _comp_include_target = st.checkbox("Benchmark against my channel", value=True,
+                                           help="Runs the identical flow on your own channel and compares. Needs the profile's channel ID in profiles.yaml.")
+        if _comp_include_target and not _comp_target_id:
+            st.caption("This profile has no channel ID in profiles.yaml, so benchmarking is unavailable; the cycle will cover competitors only.")
+            _comp_include_target = False
+        st.caption("Competitor cycles use uploads playlists and batched statistics — no search calls. Cost is a few units per channel.")
 
 st.subheader("1. Choose a topic category")
 categories = _CATEGORY_NAMES
-selected_category = st.selectbox("Topic Category", categories, index=categories.index(_DEFAULT_CATEGORY))
+selected_category = st.selectbox("Topic Category", categories, index=categories.index(_DEFAULT_CATEGORY), key="category_select")
 
 # When category changes, refresh the editable keyword text area with that category's defaults.
 if "keyword_category" not in st.session_state:
@@ -204,6 +296,8 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
         # (all regional passes) before the first search runs.
         if research_mode == "News lane":
             estimated_cost = estimate_cycle_cost(len(keywords), max_per_keyword, _nl_countries)
+        elif research_mode == "Competitor":
+            estimated_cost = estimate_competitor_cost(len(_comp_watchlist), int(_comp_videos_per), _comp_include_target)
         else:
             estimated_cost = estimate_run_cost(len(keywords), max_per_keyword)
         st.caption(f"Estimated YouTube API cost for this run: ~{estimated_cost} units (free daily quota: 10,000; guard cap: 9,000).")
@@ -266,6 +360,57 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
                 st.caption("Check that YouTube Data API v3 is enabled, the key is valid, and your Google Cloud project has quota remaining.")
             except Exception:
                 st.error("Unexpected error: the run stopped safely and no results were changed. If it repeats, note the steps taken and report it.")
+        elif research_mode == "Competitor":
+            try:
+                if not _comp_watchlist:
+                    st.warning("The watchlist for this profile is empty. Add competitor channels in the sidebar first.")
+                else:
+                    with st.spinner("Collecting competitor channel data…"):
+                        result_df, _profiles_map, _target_df = run_competitor_cycle(
+                            api_key.strip(), _comp_watchlist,
+                            _comp_target_id if _comp_include_target else None,
+                            int(_comp_videos_per), category=selected_category)
+                    if _quota_guard is not None:
+                        _quota_guard.record(estimated_cost)
+                    st.session_state["competitor_results"] = result_df
+                    st.session_state["competitor_target"] = _target_df
+                    st.session_state["competitor_profiles"] = _profiles_map
+                    st.session_state["competitor_category"] = selected_category
+                    if result_df.empty and _target_df.empty:
+                        st.warning("No competitor videos were collected. The watchlist channels may have no public uploads.")
+                    else:
+                        st.success(f"Competitor cycle complete: {len(result_df):,} competitor videos from {len(_comp_watchlist)} channel(s) analysed.")
+                        try:
+                            if _quota_conn is not None:
+                                _profile_key = _PROFILE_KEYS.get(selected_category) or (
+                                    "legacy-" + selected_category.lower().replace(" ", "-").replace("&", "and"))
+                                research_db.ensure_profile(_quota_conn, _profile_key, selected_category)
+                                _run_id = research_db.start_run(
+                                    _quota_conn, _profile_key,
+                                    {"mode": "competitor", "channels": [w["channel_id"] for w in _comp_watchlist],
+                                     "videos_per_channel": int(_comp_videos_per),
+                                     "target": _comp_target_id if _comp_include_target else None},
+                                    estimated_cost)
+                                _current_snaps = []
+                                for _cid, _prof in _profiles_map.items():
+                                    research_db.save_competitor_snapshot(_quota_conn, _run_id, _cid, _prof)
+                                    _current_snaps.append({"channel_id": _cid, **_prof})
+                                _all_videos = pd.concat([result_df, _target_df], ignore_index=True) if not _target_df.empty else result_df
+                                research_db.save_competitor_videos(_quota_conn, _run_id, _all_videos)
+                                _prev_run = research_db.previous_competitor_run(_quota_conn, _profile_key, _run_id)
+                                _prev_snaps = None
+                                if _prev_run is not None:
+                                    _prev_snaps = [s for s in research_db.list_competitor_snapshots(_quota_conn, _profile_key)
+                                                   if s["run_id"] == _prev_run]
+                                st.session_state["competitor_comparison"] = compare_snapshots(_current_snaps, _prev_snaps)
+                                research_db.finish_run(_quota_conn, _run_id)
+                        except Exception:
+                            pass
+            except RuntimeError as exc:
+                st.error(f"YouTube API error: {exc}")
+                st.caption("Check that YouTube Data API v3 is enabled, the key is valid, and your Google Cloud project has quota remaining.")
+            except Exception:
+                st.error("Unexpected error: the run stopped safely and no results were changed. If it repeats, note the steps taken and report it.")
         else:
             try:
                 with st.spinner("Collecting YouTube video and channel data…"):
@@ -317,6 +462,63 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
                 # Phase 2.2 (P1): generic message only — a raw exception can
                 # embed the request URL, which carries the API key.
                 st.error("Unexpected error: the run stopped safely and no results were changed. If it repeats, note the steps taken and report it.")
+
+# Phase 2.4 — Competitor results (kept separate from Standard/News Lane
+# results so the three result types are never confused).
+_comp_results = st.session_state.get("competitor_results")
+if research_mode == "Competitor" and isinstance(_comp_results, pd.DataFrame) and not _comp_results.empty:
+    st.divider()
+    st.subheader(f"Competitor analysis: {st.session_state.get('competitor_category', selected_category)}")
+    _profiles_map = st.session_state.get("competitor_profiles", {})
+    _target_df = st.session_state.get("competitor_target", pd.DataFrame())
+    _summaries = channel_summary(_comp_results, _profiles_map)
+    if isinstance(_target_df, pd.DataFrame) and not _target_df.empty:
+        _t_summaries = channel_summary(_target_df, _profiles_map)
+        for _s in _t_summaries:
+            _s["Channel"] = f"{_s['Channel']} (your channel)"
+        _summaries = _t_summaries + _summaries
+    if _summaries:
+        st.markdown("### Channels compared")
+        st.dataframe(pd.DataFrame(_summaries)[
+            ["Channel", "Subscribers", "Total views (channel)", "Videos analysed",
+             "Uploads/week", "Median views/day", "Median views/subscribers", "Best video", "Best video URL"]
+        ], use_container_width=True, hide_index=True)
+    _gaps = gap_topics(_comp_results, _target_df if isinstance(_target_df, pd.DataFrame) else pd.DataFrame())
+    st.markdown("### Content gaps — stories competitors cover that your recent uploads do not")
+    if _gaps:
+        st.dataframe(pd.DataFrame(_gaps), use_container_width=True, hide_index=True)
+    else:
+        st.caption("No clear gaps in this cycle: every strong competitor story cluster also appears in your recent uploads, or competitor data was too thin to cluster.")
+    st.markdown("### Trends")
+    _comparison = st.session_state.get("competitor_comparison") or {"has_history": False, "deltas": []}
+    if not _comparison.get("has_history"):
+        st.info("Baseline cycle — no earlier competitor snapshot exists for this profile, so no trend is claimed. Historical data is missing by definition on the first cycle; trends appear from the second cycle onward, comparing dated snapshots.")
+    elif _comparison.get("deltas"):
+        st.dataframe(pd.DataFrame(_comparison["deltas"]), use_container_width=True, hide_index=True)
+    else:
+        st.caption("A previous snapshot exists but no tracked channel appears in both cycles yet.")
+    st.markdown("### Competitor videos (scored with the standard formulas, competitor set only)")
+    _ctable = _comp_results.sort_values("Opportunity Score", ascending=False).reset_index(drop=True)
+    st.dataframe(_ctable[["Title", "Channel", "Published", "Views", "Views/day", "Subscribers",
+                          "Views/subscribers", "Viral Potential Score", "Opportunity Score", "URL"]],
+                 use_container_width=True, hide_index=True)
+    _dl1, _dl2, _dl3 = st.columns(3)
+    _dl1.download_button("Download competitor report (CSV)", _ctable.to_csv(index=False),
+                         file_name="competitor-report.csv", mime="text/csv")
+    try:
+        _xconn = research_db.connect()
+        _xkey = _PROFILE_KEYS.get(st.session_state.get("competitor_category", selected_category)) or ""
+        _watch_rows = research_db.list_competitors(_xconn, _xkey)
+        _snap_rows = research_db.list_competitor_snapshots(_xconn, _xkey)
+        _xconn.close()
+    except Exception:
+        _watch_rows, _snap_rows = [], []
+    _dl2.download_button("Download watchlist (CSV)",
+                         to_csv_text(_watch_rows, ["channel_id", "name", "source", "added_at"]),
+                         file_name="competitor-watchlist.csv", mime="text/csv")
+    _dl3.download_button("Download snapshots (CSV)",
+                         to_csv_text(_snap_rows, ["run_id", "finished_at", "channel_id", "subscribers", "total_views", "video_count"]),
+                         file_name="competitor-snapshots.csv", mime="text/csv")
 
 results = st.session_state.get("viral_results")
 if isinstance(results, pd.DataFrame) and not results.empty:

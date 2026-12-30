@@ -10,6 +10,7 @@ API_BASE = "https://www.googleapis.com/youtube/v3"
 SEARCH_URL = f"{API_BASE}/search"
 VIDEOS_URL = f"{API_BASE}/videos"
 CHANNELS_URL = f"{API_BASE}/channels"
+PLAYLISTS_URL = f"{API_BASE}/playlistItems"
 
 
 def api_get(url, params):
