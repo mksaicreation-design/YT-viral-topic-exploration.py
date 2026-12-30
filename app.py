@@ -1201,9 +1201,9 @@ else:
     st.markdown(
         "- **Views/day:** total views divided by the approximate age of the video.\n"
         "- **Views/subscribers:** compares video views with channel subscriber count.\n"
-        "- **Viral score:** a heuristic for sorting candidates, not an official YouTube metric.\\n"
-        "- **Viral Potential Score (0–100):** a relative score using views/day, views/subscribers, and recency within this result set.\\n"
-        "- **Topic competition:** a low/medium/high proxy based on filtered candidate counts per keyword, not the whole YouTube market.\\n"
+        "- **Viral score:** a heuristic for sorting candidates, not an official YouTube metric.\n"
+        "- **Viral Potential Score (0–100):** a relative score using views/day, views/subscribers, and recency within this result set.\n"
+        "- **Topic competition:** a low/medium/high proxy based on filtered candidate counts per keyword, not the whole YouTube market.\n"
         "- **Opportunity Score (0–100):** combines the relative viral score with the inverse of the observed competition proxy."
     )
     st.caption("Search results depend on your keywords, region, selected date range, YouTube API quota, and public data availability.")
