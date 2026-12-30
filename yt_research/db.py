@@ -78,9 +78,44 @@ CREATE TABLE IF NOT EXISTS quota_ledger (
     units_cap   INTEGER NOT NULL DEFAULT 9000
 );
 
+CREATE TABLE IF NOT EXISTS competitor_channels (
+    profile_key TEXT NOT NULL,
+    channel_id  TEXT NOT NULL,
+    name        TEXT,
+    source      TEXT,                       -- how the channel was discovered
+    added_at    TEXT NOT NULL,
+    PRIMARY KEY (profile_key, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS competitor_snapshots (
+    run_id      INTEGER NOT NULL REFERENCES runs(run_id),
+    channel_id  TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    subscribers INTEGER,                    -- NULL when the channel hides counts
+    total_views INTEGER,
+    video_count INTEGER,
+    PRIMARY KEY (run_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS competitor_videos (
+    run_id      INTEGER NOT NULL REFERENCES runs(run_id),
+    channel_id  TEXT NOT NULL,
+    video_id    TEXT NOT NULL,
+    title       TEXT,
+    published_at TEXT,
+    views       INTEGER,
+    subscribers INTEGER,                    -- the channel's count at capture
+    views_per_day REAL,
+    PRIMARY KEY (run_id, video_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_snap_video ON video_snapshots(video_id);
 CREATE INDEX IF NOT EXISTS idx_runs_profile ON runs(profile_key, started_at);
 """
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def connect(path="research.db"):
@@ -193,3 +228,93 @@ def save_results(conn, run_id, df):
              row.get("Regions")),
         )
     conn.commit()
+
+
+# --- Phase 2.4: competitor watchlist, snapshots and videos -------------------
+# All additive. The watchlist lives in the database (not profiles.yaml) so
+# it sits where a future durable store will keep it, and every entry keeps
+# its discovery source. Snapshots are dated evidence: trends are computed
+# only between two real snapshots, never inferred from one.
+
+def add_competitor(conn, profile_key, channel_id, name=None, source="manual"):
+    conn.execute(
+        "INSERT OR REPLACE INTO competitor_channels"
+        " (profile_key, channel_id, name, source, added_at) VALUES (?,?,?,?,?)",
+        (profile_key, channel_id, name, source, _utc_now()),
+    )
+    conn.commit()
+
+
+def remove_competitor(conn, profile_key, channel_id):
+    conn.execute(
+        "DELETE FROM competitor_channels WHERE profile_key=? AND channel_id=?",
+        (profile_key, channel_id),
+    )
+    conn.commit()
+
+
+def list_competitors(conn, profile_key):
+    rows = conn.execute(
+        "SELECT channel_id, name, source, added_at FROM competitor_channels"
+        " WHERE profile_key=? ORDER BY added_at, channel_id",
+        (profile_key,),
+    ).fetchall()
+    return [
+        {"channel_id": r[0], "name": r[1], "source": r[2], "added_at": r[3]}
+        for r in rows
+    ]
+
+
+def save_competitor_snapshot(conn, run_id, channel_id, stats):
+    conn.execute(
+        "INSERT OR REPLACE INTO competitor_snapshots"
+        " (run_id, channel_id, captured_at, subscribers, total_views, video_count)"
+        " VALUES (?,?,?,?,?,?)",
+        (run_id, channel_id, _utc_now(),
+         stats.get("subscribers"), stats.get("total_views"), stats.get("video_count")),
+    )
+    conn.commit()
+
+
+def save_competitor_videos(conn, run_id, df):
+    if df is None or df.empty:
+        return
+    for _, row in df.iterrows():
+        conn.execute(
+            "INSERT OR REPLACE INTO competitor_videos"
+            " (run_id, channel_id, video_id, title, published_at, views,"
+            "  subscribers, views_per_day) VALUES (?,?,?,?,?,?,?,?)",
+            (run_id, row.get("Channel ID"), row.get("Video ID"), row.get("Title"),
+             row.get("Published"),
+             int(row["Views"]) if pd.notna(row.get("Views")) else None,
+             int(row["Subscribers"]) if pd.notna(row.get("Subscribers")) else None,
+             float(row["Views/day"]) if pd.notna(row.get("Views/day")) else None),
+        )
+    conn.commit()
+
+
+def list_competitor_snapshots(conn, profile_key):
+    """All competitor snapshots for a profile, oldest first, with run dates."""
+    rows = conn.execute(
+        "SELECT s.run_id, r.finished_at, s.channel_id, s.subscribers,"
+        " s.total_views, s.video_count FROM competitor_snapshots s"
+        " JOIN runs r ON r.run_id = s.run_id WHERE r.profile_key=?"
+        " ORDER BY s.run_id, s.channel_id",
+        (profile_key,),
+    ).fetchall()
+    return [
+        {"run_id": r[0], "finished_at": r[1], "channel_id": r[2],
+         "subscribers": r[3], "total_views": r[4], "video_count": r[5]}
+        for r in rows
+    ]
+
+
+def previous_competitor_run(conn, profile_key, before_run_id):
+    """The most recent competitor run for the profile before `before_run_id`,
+    or None when this is the baseline cycle (no historical data)."""
+    row = conn.execute(
+        "SELECT run_id FROM runs WHERE profile_key=? AND run_id<?"
+        " AND params_json LIKE '%\"mode\": \"competitor\"%' ORDER BY run_id DESC LIMIT 1",
+        (profile_key, before_run_id),
+    ).fetchone()
+    return row[0] if row else None
