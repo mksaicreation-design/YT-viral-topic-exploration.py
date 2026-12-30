@@ -51,6 +51,7 @@ from yt_research.github_store import (
     GitHubSnapshotStore,
     GitHubStoreError,
 )
+from yt_research.facebook_restore import restore_all, restore_one
 
 # Durable Facebook snapshots live in this PRIVATE repository only.
 _GH_SNAPSHOT_OWNER = "mksaicreation-design"
@@ -405,14 +406,8 @@ with st.sidebar:
                             raise ValueError(_parsed_snap["error"])
                         _records = _parsed_snap["records"]
                         _restore_pages = sorted({r["page_id"] for r in _records})
-                    _existing = {r[0] for r in _fb_conn.execute("SELECT post_id FROM fb_posts").fetchall()}
-                    _dups = sum(1 for r in _records if r["post_id"] in _existing)
-                    _import_id = research_db.record_fb_import(
-                        _fb_conn, ",".join(_restore_pages), "snapshot-restore", "posts.csv",
-                        len(_records), _dups, 0, "complete", [])
-                    for _record in _records:
-                        research_db.upsert_fb_post(_fb_conn, _record)
-                        research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
+                    _import_id, _added, _dups = research_db.restore_fb_records(
+                        _fb_conn, _records, ",".join(_restore_pages), "posts.csv")
                     st.success(f"Snapshot restored: {len(_records)} posts ({_dups} already present).")
                 except Exception as exc:
                     st.error(f"Snapshot restore failed: {exc}")
@@ -431,21 +426,51 @@ with st.sidebar:
                     _gh_choice = st.selectbox("Saved snapshots (private repo)", options=_gh_names,
                                               index=len(_gh_names) - 1, key="fb_gh_snapshot")
                     if st.button("Restore this snapshot from GitHub"):
-                        try:
-                            _records, _manifest = parse_snapshot(_gh_store.load_snapshot(_gh_choice))
-                            _restore_pages = _manifest.get("page_ids") or []
-                            _existing = {r[0] for r in _fb_conn.execute("SELECT post_id FROM fb_posts").fetchall()}
-                            _dups = sum(1 for r in _records if r["post_id"] in _existing)
-                            _import_id = research_db.record_fb_import(
-                                _fb_conn, ",".join(_restore_pages), "snapshot-restore",
-                                f"github:{_gh_choice}", len(_records), _dups, 0, "complete", [])
-                            for _record in _records:
-                                research_db.upsert_fb_post(_fb_conn, _record)
-                                research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
-                            st.success(f"Snapshot {_gh_choice} restored from GitHub: "
-                                       f"{len(_records)} posts ({_dups} already present).")
-                        except Exception as exc:
-                            st.error(f"GitHub restore failed: {exc}")
+                        _one = restore_one(_gh_store, _fb_conn, _gh_choice)
+                        if _one["status"] == "restored":
+                            st.success(f"Snapshot {_gh_choice} restored from GitHub: {_one['records']} posts.")
+                        elif _one["status"] == "already_restored":
+                            st.info(f"Snapshot {_gh_choice}: {_one['reason']}")
+                        elif _one["status"] == "skipped":
+                            st.warning(f"Snapshot {_gh_choice} skipped: {_one['reason']}")
+                        else:
+                            st.error(f"Snapshot {_gh_choice} failed: {_one['reason']}")
+                    st.markdown("**Restore All Facebook Snapshots**")
+                    if not st.session_state.get("fb_restore_all_confirm"):
+                        if st.button("Restore All Facebook Snapshots"):
+                            st.session_state["fb_restore_all_confirm"] = True
+                            st.rerun()
+                    else:
+                        st.warning(f"This will restore every snapshot in the private repo "
+                                   f"({len(_gh_names)} found), in import order. Snapshots already "
+                                   "restored are skipped — nothing is duplicated or overwritten.")
+                        _rc1, _rc2 = st.columns(2)
+                        if _rc1.button("Confirm Restore All"):
+                            st.session_state["fb_restore_all_report"] = restore_all(_gh_store, _fb_conn)
+                            st.session_state["fb_restore_all_confirm"] = False
+                            st.rerun()
+                        if _rc2.button("Cancel"):
+                            st.session_state["fb_restore_all_confirm"] = False
+                            st.rerun()
+                    _ra_report = st.session_state.get("fb_restore_all_report")
+                    if _ra_report:
+                        if _ra_report["operation_error"]:
+                            st.error(_ra_report["operation_error"])
+                        else:
+                            _summary = (f"Restore All: {_ra_report['discovered']} discovered · "
+                                        f"{len(_ra_report['restored'])} restored · "
+                                        f"{len(_ra_report['already_restored'])} already restored · "
+                                        f"{len(_ra_report['failed'])} failed · "
+                                        f"{len(_ra_report['skipped'])} skipped · "
+                                        f"{_ra_report['total_records']} post records restored.")
+                            if _ra_report["complete"]:
+                                st.success(_summary)
+                            else:
+                                st.warning(_summary + " The restore is INCOMPLETE — see the failures below.")
+                            for _f in _ra_report["failed"]:
+                                st.error(f"{_f['name']}: {_f['reason']}")
+                            for _s in _ra_report["skipped"]:
+                                st.warning(f"{_s['name']} skipped: {_s['reason']}")
                 else:
                     st.caption("No snapshots found in the private repo yet.")
             try:
