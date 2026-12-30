@@ -52,6 +52,17 @@ from yt_research.github_store import (
     GitHubStoreError,
 )
 from yt_research.facebook_restore import restore_all, restore_one
+from yt_research.facebook_trends import (
+    INSUFFICIENT_MESSAGE as FB_INSUFFICIENT_MESSAGE,
+    biggest_movers,
+    freshness as fb_freshness,
+    movement_rows as fb_movement_rows,
+    page_trend_rows as fb_page_trend_rows,
+    page_trends as fb_page_trends,
+    period_comparison as fb_period_comparison,
+    post_movements as fb_post_movements,
+    trends_csv as fb_trends_csv,
+)
 
 # Durable Facebook snapshots live in this PRIVATE repository only.
 _GH_SNAPSHOT_OWNER = "mksaicreation-design"
@@ -718,9 +729,10 @@ if research_mode == "Facebook":
         _fb_view_conn = research_db.connect()
         _fb_records = research_db.load_fb_posts(_fb_view_conn)
         _fb_imports = research_db.list_fb_imports(_fb_view_conn)
+        _fb_history = research_db.load_fb_post_history(_fb_view_conn)
         _fb_view_conn.close()
     except Exception:
-        _fb_records, _fb_imports = [], []
+        _fb_records, _fb_imports, _fb_history = [], [], []
     if not _fb_records:
         st.caption("No Facebook posts imported yet. Enable a Page in the sidebar and import a Business Suite CSV export.")
     else:
@@ -785,6 +797,92 @@ if research_mode == "Facebook":
         st.dataframe(pd.DataFrame(_fb_imports)[["imported_at", "page_id", "source", "filename",
                                                 "records_imported", "duplicates", "rejected", "status"]],
                      use_container_width=True, hide_index=True)
+    st.markdown("### Historical Trends")
+    _trend_names = facebook_page_names()
+    _registered_page_ids = [p["page_id"] for p in facebook_profiles()]
+    _fresh = fb_freshness(_fb_history, _registered_page_ids)
+    _fresh_rows = [{"Page": _trend_names.get(pid, pid), "Page ID": pid,
+                    "Status": f["status"], "Last import": f["last_import_at"],
+                    "Age (days)": f["age_days"], "Snapshots": f["snapshots"],
+                    "Trend analysis": "Possible" if f["trend_possible"] else "Not yet"}
+                   for pid, f in _fresh.items()]
+    st.markdown("**Data freshness** (Fresh ≤ 7 days · Due for update ≤ 21 days · Stale over 21 days; fewer than two imports = insufficient history)")
+    st.dataframe(pd.DataFrame(_fresh_rows), use_container_width=True, hide_index=True)
+    _trends = fb_page_trends(_fb_history)
+    if not _fb_history:
+        st.caption("No historical data yet — import a Business Suite CSV (or restore snapshots) and trends will build from the second import onwards.")
+    else:
+        for _pid, _trend in _trends.items():
+            st.markdown(f"**{_trend_names.get(_pid, _pid)}** — {_trend['posts_total']} posts · {_trend['snapshots']} snapshots")
+            if not _trend["trend_possible"]:
+                st.caption(FB_INSUFFICIENT_MESSAGE)
+                continue
+            _series_df = pd.DataFrame(_trend["series"])[["imported_at", "posts_present", "total_engagement", "total_reach"]]
+            _series_df.columns = ["Import", "Posts present", "Total engagement (cumulative at import)", "Total reach"]
+            st.dataframe(_series_df, use_container_width=True, hide_index=True)
+            st.caption(f"Gained between the last two imports (posts present in both): {_trend['gained_engagement_last_two']} · "
+                       f"Engagement from newly-seen posts in the latest import: {_trend['new_posts_engagement_latest']} · "
+                       f"Cumulative latest engagement: {_trend['cumulative_latest_engagement']} · "
+                       f"Average per post: {_trend['avg_engagement_latest']} · Median: {_trend['median_engagement_latest']}")
+            if _trend["best_posts"]:
+                st.markdown("Best-performing posts (latest metrics)")
+                st.dataframe(pd.DataFrame(_trend["best_posts"]), use_container_width=True, hide_index=True)
+            if _trend["formats"]:
+                st.markdown("Format performance (latest metrics)")
+                st.dataframe(pd.DataFrame(_trend["formats"]), use_container_width=True, hide_index=True)
+            if _trend["topics"]:
+                st.markdown("Topic performance (latest metrics, shared story clustering)")
+                st.dataframe(pd.DataFrame(_trend["topics"]), use_container_width=True, hide_index=True)
+        _chart_data = {}
+        for _pid, _trend in _trends.items():
+            if _trend["trend_possible"]:
+                for _row in _trend["series"]:
+                    if _row["total_engagement"] is not None:
+                        _chart_data.setdefault(f"Import {_row['import_id']} · {str(_row['imported_at'])[:10]}", {})[
+                            _trend_names.get(_pid, _pid)] = _row["total_engagement"]
+        if _chart_data:
+            st.markdown("**Page engagement history** (total engagement at each import; a gap means the Page was not in that import)")
+            st.line_chart(pd.DataFrame(_chart_data).T)
+        _movements = fb_post_movements(_fb_history)
+        _movers = biggest_movers(_movements, 10)
+        if _movers:
+            st.markdown("**Biggest movers** (engagement gained since each post's previous snapshot)")
+            st.dataframe(pd.DataFrame([{
+                "Page": _trend_names.get(m["page_id"], m["page_id"]), "Post": m["title"],
+                "Previous": m["previous_engagement"], "Latest": m["latest_engagement"],
+                "Change": m["delta_engagement"], "Change %": m["pct_engagement"],
+            } for m in _movers]), use_container_width=True, hide_index=True)
+        _declining = [m for m in _movements if m["status"] == "declining" and not m["absent_from_latest"]]
+        _unchanged = [m for m in _movements if m["status"] == "unchanged"]
+        st.caption(f"Declining posts (present in the latest import): {len(_declining)} · Unchanged: {len(_unchanged)} · "
+                   "Posts absent from the latest export are flagged in the export below — absence is never counted as a decline.")
+        for _period in ("weekly", "monthly"):
+            _comparison = fb_period_comparison(_fb_history, _period)
+            st.markdown(f"**{_period.capitalize()} comparison**")
+            if _comparison["periods"]:
+                st.dataframe(pd.DataFrame(_comparison["periods"]), use_container_width=True, hide_index=True)
+            if _comparison["reliable"] and _comparison["comparison"]:
+                _c = _comparison["comparison"]
+                st.caption(f"Engagement gained: {_c['previous_period']} = {_c['previous_gained']} → "
+                           f"{_c['current_period']} = {_c['current_gained']} (change {_c['delta']}, {_c['pct']}%). "
+                           "Periods have unequal lengths by nature; gains are per-period totals, not daily rates.")
+            else:
+                st.caption(_comparison["note"])
+        st.markdown("**Trend exports** (every row carries its Page, post and source import timestamps)")
+        _tx1, _tx2 = st.columns(2)
+        _tx1.download_button("Page trends (CSV)",
+                             fb_trends_csv(fb_page_trend_rows(_trends, _fb_history),
+                                           ["Page ID", "Posts", "Snapshots", "Cumulative engagement (latest)",
+                                            "Gained between last two imports", "New-post engagement (latest import)",
+                                            "Average engagement", "Median engagement", "First import", "Latest import"]),
+                             file_name="facebook-page-trends.csv", mime="text/csv")
+        _tx2.download_button("Post movements (CSV)",
+                             fb_trends_csv(fb_movement_rows(_movements),
+                                           ["Page ID", "Post ID", "Title", "Type", "Published", "First seen", "Last seen",
+                                            "Previous engagement", "Latest engagement", "Change", "Change %",
+                                            "Previous reach", "Latest reach", "Reach change", "Status",
+                                            "Absent from latest export"]),
+                             file_name="facebook-post-movements.csv", mime="text/csv")
 
 # Phase 2.4 — Competitor results (kept separate from Standard/News Lane
 # results so the three result types are never confused).
