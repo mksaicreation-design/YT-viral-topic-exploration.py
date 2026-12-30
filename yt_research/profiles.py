@@ -61,6 +61,46 @@ def _load_profiles():
         return None
 
 
+def _load_defaults_raw():
+    try:
+        data = yaml.safe_load(_PROFILES_PATH.read_text(encoding="utf-8"))
+        defaults = data.get("defaults", {})
+        return defaults if isinstance(defaults, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_defaults():
+    """The profiles.yaml `defaults:` block (region, language, cadence...).
+
+    Stage 1 improvement: the app previously ignored these and always
+    defaulted its Region/Language widgets to Worldwide/Any, so profile
+    searches ran unscoped. Returns {} when the file is missing/unreadable.
+    """
+    return _load_defaults_raw()
+
+
+_REGION_LABELS = {
+    "GB": "United Kingdom", "US": "United States", "CA": "Canada",
+    "AU": "Australia", "IN": "India",
+}
+_LANGUAGE_LABELS = {"en": "English"}
+
+
+def region_label_for(code):
+    """UI label for a profiles.yaml region code ('GB' -> 'United Kingdom')."""
+    if not code:
+        return None
+    return _REGION_LABELS.get(str(code).upper())
+
+
+def language_label_for(code):
+    """UI label for a profiles.yaml language code ('en' -> 'English')."""
+    if not code:
+        return None
+    return _LANGUAGE_LABELS.get(str(code).lower())
+
+
 def load_category_map():
     """Returns (names, keywords_by_name, key_by_name, default_name).
 

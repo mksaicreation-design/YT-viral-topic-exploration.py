@@ -5,10 +5,16 @@ import pandas as pd
 import streamlit as st
 
 from yt_research import db as research_db
-from yt_research.profiles import load_category_map
+from yt_research.profiles import (
+    language_label_for,
+    load_category_map,
+    load_defaults,
+    region_label_for,
+)
 from yt_research.quota import QuotaGuard, check_run_allowed, estimate_run_cost
 from yt_research.diagnostic import check_api_connection
 from yt_research.research import fetch_research
+from yt_research.clustering import add_cluster_columns
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
 # (api / scoring / research / duration / profiles / db / quota). Scoring
@@ -99,9 +105,23 @@ with st.sidebar:
         st.info("Hidden-subscriber channels will be excluded while a numeric subscriber limit is active. Select No limit to include them.")
 
     min_views = st.number_input("Minimum views", min_value=0, value=1000, step=500)
-    region = st.selectbox("Region", ["Worldwide", "United Kingdom", "United States", "Canada", "Australia", "India"])
+    # Stage 1 improvement: default Region/Language from the channel
+    # profiles (profiles.yaml defaults: GB / English) instead of always
+    # starting at Worldwide/Any. The user can still change both freely.
+    _profile_defaults = load_defaults()
+    _region_options = ["Worldwide", "United Kingdom", "United States", "Canada", "Australia", "India"]
+    _region_default = region_label_for(_profile_defaults.get("region"))
+    region = st.selectbox(
+        "Region", _region_options,
+        index=_region_options.index(_region_default) if _region_default in _region_options else 0,
+    )
     region_codes = {"Worldwide": None, "United Kingdom": "GB", "United States": "US", "Canada": "CA", "Australia": "AU", "India": "IN"}
-    language = st.selectbox("Search language", ["Any", "English"])
+    _language_options = ["Any", "English"]
+    _language_default = language_label_for(_profile_defaults.get("language"))
+    language = st.selectbox(
+        "Search language", _language_options,
+        index=_language_options.index(_language_default) if _language_default in _language_options else 0,
+    )
 
 st.subheader("1. Choose a topic category")
 categories = _CATEGORY_NAMES
@@ -175,6 +195,14 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
                     try:
                         if _quota_guard is not None:
                             _quota_guard.record(estimated_cost)
+                            # Stage 1 improvement: re-render the usage
+                            # caption AFTER recording, so the figure shown
+                            # includes this run (the pre-run caption above
+                            # necessarily shows the pre-run total).
+                            try:
+                                st.caption(f"Daily quota usage: {_quota_guard.used_today()} of {_quota_guard.cap} units used today (Pacific day).")
+                            except Exception:
+                                pass
                         if _quota_conn is not None:
                             _profile_key = _PROFILE_KEYS.get(selected_category) or (
                                 "legacy-" + selected_category.lower().replace(" ", "-").replace("&", "and"))
@@ -221,9 +249,11 @@ if isinstance(results, pd.DataFrame) and not results.empty:
         "Newest": ("Published", False),
     }
     col, asc = sort_map[sort_by]
-    _filtered = results
+    # Stage 1 improvement: story clusters are computed on the full result
+    # set (before filtering) so cluster sizes stay stable across filters.
+    _filtered = add_cluster_columns(results)
     if format_choice != "All formats" and "Format" in results.columns:
-        _filtered = results[results["Format"] == {"Shorts": "short", "Long": "long", "Unknown": "unknown"}[format_choice]]
+        _filtered = _filtered[_filtered["Format"] == {"Shorts": "short", "Long": "long", "Unknown": "unknown"}[format_choice]]
     shown = _filtered.sort_values(col, ascending=asc, na_position="last").reset_index(drop=True)
     a, b, c, d = st.columns(4)
     a.metric("Videos", f"{len(shown):,}")
@@ -260,10 +290,30 @@ if isinstance(results, pd.DataFrame) and not results.empty:
     st.dataframe(keyword_summary, use_container_width=True, hide_index=True)
 
     st.markdown("### Video candidates")
+    # Stage 1 improvement: optional story grouping — shows the strongest
+    # video per story cluster. All individual records remain in the data,
+    # the summary above and the CSV export; this affects only this table.
+    _group_by_story = st.checkbox(
+        "Group by story (strongest video per story)", value=False,
+        help="Videos covering the same story share a Story cluster ID. "
+             "Grouping shows one representative per cluster here; nothing is removed from the data.",
+    )
+    if _group_by_story and "Story cluster" in shown.columns:
+        _rep_idx = shown.groupby("Story cluster")["Viral Potential Score"].idxmax()
+        _display = shown.loc[_rep_idx].sort_values(col, ascending=asc, na_position="last").reset_index(drop=True)
+    else:
+        _display = shown
+    _table = _display.copy()
+    _table["Topic"] = _table["Keyword"]
+    if "Format" not in _table.columns:
+        _table["Format"] = "Unknown"
+    _table["Format"] = _table["Format"].map(
+        {"short": "Shorts", "long": "Long", "unknown": "Unknown"}).fillna(_table["Format"])
     st.dataframe(
-        shown[["Title", "Channel", "Published", "Views", "Views/day", "Subscribers",
-               "Views/subscribers", "Viral score", "Viral Potential Score",
-               "Topic competition", "Opportunity Score", "Opportunity label", "Keyword", "URL"]],
+        _table[["Title", "Channel", "Topic", "Format", "Story cluster", "Cluster size",
+                "Published", "Views", "Views/day", "Subscribers",
+                "Views/subscribers", "Viral score", "Viral Potential Score",
+                "Topic competition", "Opportunity Score", "Opportunity label", "URL"]],
         use_container_width=True, hide_index=True,
         column_config={
             "URL": st.column_config.LinkColumn("Watch", display_text="Open video"),
@@ -408,3 +458,48 @@ else:
         "- **Opportunity Score (0–100):** combines the relative viral score with the inverse of the observed competition proxy."
     )
     st.caption("Search results depend on your keywords, region, selected date range, YouTube API quota, and public data availability.")
+
+
+# Stage 1 improvement: visible run history. Read-only; storage problems
+# must never break the app, and the connection is always closed.
+st.divider()
+st.subheader("Research history")
+_hist_conn = None
+try:
+    try:
+        _hist_conn = research_db.connect()
+    except Exception:
+        _hist_conn = None
+    if _hist_conn is None:
+        st.caption("History unavailable.")
+    else:
+        _runs = research_db.list_runs(_hist_conn, limit=20)
+        if not _runs:
+            st.caption("No runs recorded yet. History is stored locally with the app; on Streamlit Cloud it may be cleared when the app restarts.")
+        else:
+            import json as _json
+
+            _hist_rows = []
+            for _r in _runs:
+                try:
+                    _p = _json.loads(_r.get("params_json") or "{}")
+                except Exception:
+                    _p = {}
+                _hist_rows.append({
+                    "Run": _r["run_id"],
+                    "When (UTC)": (_r.get("started_at") or "").replace("T", " ")[:16],
+                    "Profile": _r.get("display_name") or _r.get("profile_key"),
+                    "Days": _p.get("days", "—"),
+                    "Region": _p.get("region", "—"),
+                    "Language": _p.get("language", "—"),
+                    "Results": _r.get("results_count", 0),
+                    "Est. cost (units)": _r.get("quota_cost", 0),
+                    "Status": _r.get("status", ""),
+                })
+            st.dataframe(pd.DataFrame(_hist_rows), use_container_width=True, hide_index=True)
+            st.caption("History is stored locally with the app; on Streamlit Cloud it may be cleared when the app restarts. Durable storage is a separate, later decision.")
+except Exception:
+    st.caption("History unavailable.")
+finally:
+    if _hist_conn is not None:
+        _hist_conn.close()
