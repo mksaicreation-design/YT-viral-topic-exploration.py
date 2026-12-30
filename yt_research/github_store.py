@@ -63,9 +63,22 @@ class GitHubSnapshotStore:
     """Create-only snapshot storage in one GitHub repository."""
 
     def __init__(self, owner, repo, token, branch="main",
-                 base_path=DEFAULT_BASE_PATH, transport=None):
+                 base_path=DEFAULT_BASE_PATH, transport=None,
+                 snapshot_files=SNAPSHOT_FILES, label="Facebook import"):
         if not token:
             raise ValueError("A GitHub token is required.")
+        files = tuple(snapshot_files or ())
+        if not files:
+            raise ValueError("snapshot_files must name at least one file.")
+        if len(set(files)) != len(files):
+            raise ValueError("snapshot_files must not contain duplicates.")
+        for filename in files:
+            if (not filename or "/" in filename or "\\" in filename
+                    or filename in (".", "..")):
+                raise ValueError(
+                    "snapshot_files entries must be single safe path segments.")
+        self.snapshot_files = files
+        self.label = label
         self.owner = owner
         self.repo = repo
         self.branch = branch
@@ -144,7 +157,7 @@ class GitHubSnapshotStore:
         files completes safely."""
         self._check_name(name)
         written = []
-        for filename in SNAPSHOT_FILES:
+        for filename in self.snapshot_files:
             if filename not in files:
                 raise ValueError(f"Snapshot is missing {filename}.")
             path = self._snapshot_path(name, filename)
@@ -156,17 +169,18 @@ class GitHubSnapshotStore:
                     f"Snapshot '{name}' already contains a different "
                     f"{filename} on GitHub; refusing to overwrite.")
             self._put_file(path, files[filename],
-                           f"Add Facebook import snapshot {name} ({filename})")
+                           f"Add {self.label} snapshot {name} ({filename})")
             written.append(filename)
         return written
 
     def load_snapshot(self, name):
-        """Both snapshot files as {filename: text}; GitHubNotFound when
-        either file is missing (an incomplete snapshot is not a snapshot)."""
+        """All configured snapshot files as {filename: text};
+        GitHubNotFound when any file is missing (an incomplete snapshot
+        is not a snapshot)."""
         self._check_name(name)
         files = {}
         missing = []
-        for filename in SNAPSHOT_FILES:
+        for filename in self.snapshot_files:
             content = self._get_file(self._snapshot_path(name, filename))
             if content is None:
                 missing.append(filename)
