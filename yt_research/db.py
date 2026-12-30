@@ -431,15 +431,36 @@ def find_fb_import(conn, source, filename):
     return row[0] if row else None
 
 
+def _coerce_timestamp(value):
+    """Return `value` unchanged when it is a parseable ISO timestamp,
+    else the current UTC time. Used so a snapshot's ORIGINAL export
+    time is preserved on restore, with the restore time only as a
+    fallback for a missing or invalid manifest timestamp."""
+    if value:
+        try:
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return str(value)
+        except ValueError:
+            pass
+    return _utc_now()
+
+
 def restore_fb_records(conn, records, page_label, filename_label,
-                       source="snapshot-restore"):
+                       source="snapshot-restore", timestamp=None):
     """Persist one restored snapshot ATOMICALLY: the import-history row,
     the post-registry rows and the per-post metric snapshots are written
     in a single transaction, so a failure part-way rolls the whole
     snapshot back and leaves no partial restore behind. (The individual
     helpers commit per call, so this function performs the same writes
     inside one transaction instead of composing them.)
+
+    `timestamp` is the snapshot's original export time (the manifest's
+    exported_at): when valid it becomes the import's imported_at and
+    every metric row's captured_at, so restored history keeps its
+    original measurement time. When missing or invalid, the restore
+    time is used. No schema change is needed — both columns are TEXT.
     Returns (import_id, added, duplicates)."""
+    stamp = _coerce_timestamp(timestamp)
     added = 0
     duplicates = 0
     with conn:
@@ -447,7 +468,7 @@ def restore_fb_records(conn, records, page_label, filename_label,
             "INSERT INTO fb_imports (page_id, source, filename, imported_at,"
             " records_imported, duplicates, rejected, status, warnings)"
             " VALUES (?,?,?,?,?,?,?,?,?)",
-            (page_label, source, filename_label, _utc_now(), len(records),
+            (page_label, source, filename_label, stamp, len(records),
              0, 0, "complete", _json.dumps([])))
         import_id = cursor.lastrowid
         for record in records:
@@ -464,7 +485,7 @@ def restore_fb_records(conn, records, page_label, filename_label,
                 "INSERT OR REPLACE INTO fb_post_snapshots"
                 " (import_id, post_id, captured_at, reach, impressions, reactions, comments, shares, video_views)"
                 " VALUES (?,?,?,?,?,?,?,?,?)",
-                (import_id, record["post_id"], _utc_now(), record.get("reach"),
+                (import_id, record["post_id"], stamp, record.get("reach"),
                  record.get("impressions"), record.get("reactions"), record.get("comments"),
                  record.get("shares"), record.get("video_views")))
         conn.execute("UPDATE fb_imports SET duplicates=? WHERE import_id=?",

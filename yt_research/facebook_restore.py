@@ -68,7 +68,8 @@ def restore_one(store, conn, name):
     pages = manifest.get("page_ids") or sorted({r["page_id"] for r in records})
     try:
         research_db.restore_fb_records(conn, records, ",".join(pages),
-                                       snapshot_provenance(name), RESTORE_SOURCE)
+                                       snapshot_provenance(name), RESTORE_SOURCE,
+                                       timestamp=manifest.get("exported_at"))
     except Exception as exc:
         return {"name": name, "status": "failed", "records": 0,
                 "reason": f"Database write failed (rolled back): {exc}"}
@@ -112,7 +113,8 @@ def restore_all(store, conn):
         pages = manifest.get("page_ids") or sorted({r["page_id"] for r in records})
         try:
             research_db.restore_fb_records(conn, records, ",".join(pages),
-                                           snapshot_provenance(name), RESTORE_SOURCE)
+                                           snapshot_provenance(name), RESTORE_SOURCE,
+                                           timestamp=manifest.get("exported_at"))
         except Exception as exc:
             report["failed"].append(
                 {"name": name, "reason": f"Database write failed (rolled back): {exc}"})

@@ -214,7 +214,7 @@ def test_restore_all_db_failure_marks_only_that_snapshot(tmp_path):
     })
     real = research_db.restore_fb_records
 
-    def flaky(conn_, records, page_label, filename_label, source="snapshot-restore"):
+    def flaky(conn_, records, page_label, filename_label, source="snapshot-restore", **kwargs):
         if filename_label == "github:import-000002":
             raise RuntimeError("simulated write failure")
         return real(conn_, records, page_label, filename_label, source)
