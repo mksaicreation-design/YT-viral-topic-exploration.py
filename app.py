@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from yt_research import db as research_db
+from yt_research import startup as startup_recovery
 from yt_research.profiles import (
     facebook_page_names,
     facebook_profiles,
@@ -92,6 +93,39 @@ _CATEGORY_NAMES, CATEGORY_KEYWORDS, _PROFILE_KEYS, _DEFAULT_CATEGORY = load_cate
 st.set_page_config(page_title="YouTube Viral Topics Tool", page_icon="📈", layout="wide")
 st.title("📈 YouTube Viral Topics Research Tool")
 st.caption("Discover recent YouTube videos, rank topic opportunities, create original-script prompts, and export research results.")
+
+# Phase 2.6b: durable state recovery, checked once per session. Profiles
+# were initialised above from profiles.yaml (load_category_map) before
+# any restoration, per the recovery design. A healthy database starts
+# untouched; a corrupt one stops the app with guidance and is never
+# overwritten; a missing one is restored from the latest valid snapshot
+# in the private repo, or the app starts fresh WITH the warning shown —
+# an empty start is never reported as a recovery.
+if "startup_recovery" not in st.session_state:
+    try:
+        _state_token = st.secrets.get("github_snapshots_token", "")
+    except Exception:
+        _state_token = ""
+    try:
+        st.session_state["startup_recovery"] = startup_recovery.ensure_database(
+            token=_state_token or None)
+    except Exception as _startup_exc:  # recovery must never break startup itself
+        st.session_state["startup_recovery"] = {
+            "status": "no-recovery", "reason": "startup-error",
+            "detail": str(_startup_exc)}
+_startup = st.session_state["startup_recovery"]
+if _startup["status"] == "corrupt":
+    st.error(f"⚠️ The app database failed its integrity check ({_startup['detail']}). "
+             f"{_startup['guidance']}")
+    st.stop()
+elif _startup["status"] == "restored":
+    st.success(f"♻️ App state recovered from durable snapshot {_startup['snapshot']} "
+               f"(exported {_startup['exported_at']}): {_startup['rows']} records restored "
+               "with their original IDs, timestamps and quota history.")
+elif _startup["status"] == "no-recovery":
+    st.warning(f"ℹ️ Started with a fresh database — durable recovery unavailable "
+               f"({_startup.get('reason')}): {_startup.get('detail', '')} "
+               "Any earlier research history is NOT in this database.")
 
 with st.sidebar:
     st.header("Search settings")
@@ -489,6 +523,24 @@ with st.sidebar:
                 _fb_conn.close()
             except Exception:
                 pass
+        st.markdown("**App state backup (Phase 2.6b)**")
+        st.caption("Backs up the app's operational state (research history, competitor data and the quota ledger — not Facebook data, which has its own snapshots above) to the private repo under state-snapshots/. Manual only; on the next fresh start the app restores the latest valid state snapshot automatically.")
+        if _gh_store is None:
+            st.caption("Not configured — add a github_snapshots_token to the app's Secrets to enable state backups.")
+        elif st.button("Back up app state now"):
+            try:
+                _bk_token = st.secrets.get("github_snapshots_token", "")
+            except Exception:
+                _bk_token = ""
+            _bk = startup_recovery.backup_now(token=_bk_token or None)
+            if _bk["status"] == "saved":
+                st.success(f"App state backed up as {_bk['snapshot']}: {_bk['records']} records (exported {_bk['exported_at']}).")
+            elif _bk["status"] == "skipped":
+                st.info(_bk["reason"])
+            elif _bk["status"] == "busy":
+                st.warning(_bk["reason"])
+            else:
+                st.error(f"App state backup failed: {_bk['error']}")
         st.caption("Manual imports only: this mode never calls the Facebook API and cannot publish. Snapshots are the durable record that survives app reboots — saved automatically to the private facebook-automation-system repo when GitHub persistence is configured, otherwise download both files from the main panel after each import.")
 
 st.subheader("1. Choose a topic category")
