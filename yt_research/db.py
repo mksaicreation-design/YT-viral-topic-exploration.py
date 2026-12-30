@@ -108,6 +108,31 @@ def finish_run(conn, run_id, status="complete"):
     conn.commit()
 
 
+def list_runs(conn, limit=20):
+    """Recent research runs for the history view (Stage 1 improvement).
+
+    Read-only. Returns a list of dicts, newest first, each with the run's
+    metadata and its recorded result count. Never raises on a missing
+    table beyond what connect() already guarantees.
+    """
+    cur = conn.execute(
+        """SELECT r.run_id, r.profile_key,
+                  COALESCE(p.display_name, r.profile_key) AS display_name,
+                  r.started_at, r.finished_at, r.status, r.quota_cost,
+                  r.params_json,
+                  COUNT(s.snapshot_id) AS results_count
+           FROM runs r
+           LEFT JOIN profiles p ON p.profile_key = r.profile_key
+           LEFT JOIN video_snapshots s ON s.run_id = r.run_id
+           GROUP BY r.run_id
+           ORDER BY r.run_id DESC
+           LIMIT ?""",
+        (int(limit),),
+    )
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
 def ensure_profile(conn, profile_key, display_name, platform="youtube"):
     conn.execute(
         "INSERT OR IGNORE INTO profiles (profile_key, display_name, platform) VALUES (?,?,?)",
