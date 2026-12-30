@@ -496,6 +496,30 @@ def list_fb_imports(conn, limit=50):
              "warnings": _json.loads(r[9]) if r[9] else []} for r in rows]
 
 
+def load_fb_post_history(conn, page_id=None):
+    """The FULL per-post metric history: one record per post per import,
+    in import order, each carrying its import's timestamp. This is the
+    read path for trend analytics (Phase 2.5b2) — load_fb_posts remains
+    the latest-only view. Read-only: never writes."""
+    query = (
+        "SELECT p.post_id, p.page_id, p.created_time, p.post_type, p.title, p.permalink,"
+        " s.import_id, i.imported_at, s.captured_at, s.reach, s.impressions,"
+        " s.reactions, s.comments, s.shares, s.video_views"
+        " FROM fb_post_snapshots s"
+        " JOIN fb_posts p ON p.post_id = s.post_id"
+        " JOIN fb_imports i ON i.import_id = s.import_id"
+    )
+    params = ()
+    if page_id:
+        query += " WHERE p.page_id=?"
+        params = (page_id,)
+    query += " ORDER BY s.import_id, p.post_id"
+    columns = ["post_id", "page_id", "created_time", "post_type", "title",
+               "permalink", "import_id", "imported_at", "captured_at", "reach",
+               "impressions", "reactions", "comments", "shares", "video_views"]
+    return [dict(zip(columns, row)) for row in conn.execute(query, params).fetchall()]
+
+
 def load_fb_posts(conn, page_id=None):
     """All stored posts with their LATEST snapshot metrics, as record
     dicts in the facebook_import module's canonical shape."""
