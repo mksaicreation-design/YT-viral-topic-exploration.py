@@ -61,6 +61,50 @@ def _load_profiles():
         return None
 
 
+def profile_list(profiles=None):
+    """All profiles as a list of dicts, each with its registry key
+    injected as "key". Takes the raw mapping from _load_profiles()
+    (loaded when not given); anything that is not a dict of dicts
+    yields an empty list. NOTE: _load_profiles() returns a DICT —
+    iterating it directly yields string keys, which is the defect this
+    helper exists to prevent at application call sites."""
+    if profiles is None:
+        profiles = _load_profiles()
+    if not isinstance(profiles, dict):
+        return []
+    result = []
+    for key, profile in profiles.items():
+        if isinstance(profile, dict):
+            result.append({"key": key, **profile})
+    return result
+
+
+def facebook_profiles(profiles=None):
+    """Registered Facebook Page profiles: platform "facebook" with a
+    Page ID, each carrying its registry key."""
+    return [p for p in profile_list(profiles)
+            if p.get("platform") == "facebook" and p.get("page_id")]
+
+
+def facebook_page_names(profiles=None):
+    """{page_id: display name} for the registered Facebook Pages."""
+    return {p["page_id"]: (p.get("display_name") or p["page_id"])
+            for p in facebook_profiles(profiles)}
+
+
+def profile_by_key(key, profiles=None):
+    """One profile by registry key, with "key" injected, or {} when the
+    key is absent or the profile is malformed."""
+    if profiles is None:
+        profiles = _load_profiles()
+    if not isinstance(profiles, dict):
+        return {}
+    profile = profiles.get(key)
+    if not isinstance(profile, dict):
+        return {}
+    return {"key": key, **profile}
+
+
 def _load_defaults_raw():
     try:
         data = yaml.safe_load(_PROFILES_PATH.read_text(encoding="utf-8"))
