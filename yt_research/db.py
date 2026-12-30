@@ -109,6 +109,50 @@ CREATE TABLE IF NOT EXISTS competitor_videos (
     PRIMARY KEY (run_id, video_id)
 );
 
+CREATE TABLE IF NOT EXISTS fb_pages (
+    page_id     TEXT PRIMARY KEY,
+    profile_key TEXT,
+    name        TEXT,
+    enabled     INTEGER NOT NULL DEFAULT 0,
+    added_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fb_imports (
+    import_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_id          TEXT,
+    source           TEXT NOT NULL,         -- 'csv' | 'snapshot-restore'
+    filename         TEXT,
+    imported_at      TEXT NOT NULL,
+    records_imported INTEGER NOT NULL DEFAULT 0,
+    duplicates       INTEGER NOT NULL DEFAULT 0,
+    rejected         INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL,         -- 'complete' | 'partial' | 'failed'
+    warnings         TEXT                   -- JSON list of validation warnings
+);
+
+CREATE TABLE IF NOT EXISTS fb_posts (
+    post_id      TEXT PRIMARY KEY,
+    page_id      TEXT NOT NULL,
+    created_time TEXT,
+    post_type    TEXT,
+    title        TEXT,
+    permalink    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fb_post_snapshots (
+    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id   INTEGER NOT NULL REFERENCES fb_imports(import_id),
+    post_id     TEXT NOT NULL REFERENCES fb_posts(post_id),
+    captured_at TEXT NOT NULL,
+    reach       INTEGER,
+    impressions INTEGER,
+    reactions   INTEGER,
+    comments    INTEGER,
+    shares      INTEGER,
+    video_views INTEGER,
+    UNIQUE (import_id, post_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_snap_video ON video_snapshots(video_id);
 CREATE INDEX IF NOT EXISTS idx_runs_profile ON runs(profile_key, started_at);
 """
@@ -318,3 +362,105 @@ def previous_competitor_run(conn, profile_key, before_run_id):
         (profile_key, before_run_id),
     ).fetchone()
     return row[0] if row else None
+
+
+# --- Phase 2.5a: Facebook CSV import -------------------------------------------
+# Additive. Facebook data lives in its own tables, never in the YouTube
+# tables. Posts are upserted by post_id (duplicates detected, never
+# double-stored); metrics are stored per import as dated snapshots.
+
+import json as _json
+
+
+def ensure_fb_page(conn, page_id, profile_key=None, name=None):
+    conn.execute(
+        "INSERT OR IGNORE INTO fb_pages (page_id, profile_key, name, enabled, added_at)"
+        " VALUES (?,?,?,?,?)",
+        (page_id, profile_key, name, 0, _utc_now()),
+    )
+    conn.commit()
+
+
+def set_fb_page_enabled(conn, page_id, enabled):
+    conn.execute("UPDATE fb_pages SET enabled=? WHERE page_id=?",
+                 (1 if enabled else 0, page_id))
+    conn.commit()
+
+
+def list_fb_pages(conn):
+    rows = conn.execute(
+        "SELECT page_id, profile_key, name, enabled FROM fb_pages ORDER BY name"
+    ).fetchall()
+    return [{"page_id": r[0], "profile_key": r[1], "name": r[2], "enabled": bool(r[3])}
+            for r in rows]
+
+
+def record_fb_import(conn, page_id, source, filename, imported, duplicates,
+                     rejected, status, warnings):
+    cursor = conn.execute(
+        "INSERT INTO fb_imports (page_id, source, filename, imported_at,"
+        " records_imported, duplicates, rejected, status, warnings)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (page_id, source, filename, _utc_now(), imported, duplicates,
+         rejected, status, _json.dumps(warnings or [])),
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def upsert_fb_post(conn, record):
+    """Insert the post if new. Returns True when newly added, False when
+    the post_id already existed (a duplicate — never stored twice)."""
+    cursor = conn.execute(
+        "INSERT OR IGNORE INTO fb_posts (post_id, page_id, created_time, post_type, title, permalink)"
+        " VALUES (?,?,?,?,?,?)",
+        (record["post_id"], record["page_id"], record.get("created_time"),
+         record.get("post_type"), record.get("title"), record.get("permalink")),
+    )
+    conn.commit()
+    return cursor.rowcount > 0
+
+
+def save_fb_snapshot_row(conn, import_id, record):
+    conn.execute(
+        "INSERT OR REPLACE INTO fb_post_snapshots"
+        " (import_id, post_id, captured_at, reach, impressions, reactions, comments, shares, video_views)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (import_id, record["post_id"], _utc_now(), record.get("reach"),
+         record.get("impressions"), record.get("reactions"), record.get("comments"),
+         record.get("shares"), record.get("video_views")),
+    )
+    conn.commit()
+
+
+def list_fb_imports(conn, limit=50):
+    rows = conn.execute(
+        "SELECT import_id, page_id, source, filename, imported_at, records_imported,"
+        " duplicates, rejected, status, warnings FROM fb_imports ORDER BY import_id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [{"import_id": r[0], "page_id": r[1], "source": r[2], "filename": r[3],
+             "imported_at": r[4], "records_imported": r[5], "duplicates": r[6],
+             "rejected": r[7], "status": r[8],
+             "warnings": _json.loads(r[9]) if r[9] else []} for r in rows]
+
+
+def load_fb_posts(conn, page_id=None):
+    """All stored posts with their LATEST snapshot metrics, as record
+    dicts in the facebook_import module's canonical shape."""
+    query = (
+        "SELECT p.post_id, p.page_id, p.created_time, p.post_type, p.title, p.permalink,"
+        " s.reach, s.impressions, s.reactions, s.comments, s.shares, s.video_views"
+        " FROM fb_posts p LEFT JOIN fb_post_snapshots s ON s.post_id = p.post_id"
+        " AND s.snapshot_id = (SELECT MAX(snapshot_id) FROM fb_post_snapshots WHERE post_id = p.post_id)"
+    )
+    params = ()
+    if page_id:
+        query += " WHERE p.page_id=?"
+        params = (page_id,)
+    query += " ORDER BY p.created_time"
+    rows = conn.execute(query, params).fetchall()
+    return [{"post_id": r[0], "page_id": r[1], "created_time": r[2], "post_type": r[3],
+             "title": r[4], "permalink": r[5], "reach": r[6], "impressions": r[7],
+             "reactions": r[8], "comments": r[9], "shares": r[10], "video_views": r[11],
+             "page_name": None} for r in rows]
