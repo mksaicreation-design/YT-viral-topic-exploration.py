@@ -7,10 +7,12 @@ import streamlit as st
 
 from yt_research import db as research_db
 from yt_research.profiles import (
-    _load_profiles,
+    facebook_page_names,
+    facebook_profiles,
     language_label_for,
     load_category_map,
     load_defaults,
+    profile_by_key,
     region_label_for,
 )
 from yt_research.quota import QuotaGuard, check_run_allowed, estimate_run_cost
@@ -221,7 +223,7 @@ with st.sidebar:
         _comp_category = st.session_state.get("category_select", _DEFAULT_CATEGORY)
         _comp_key = _PROFILE_KEYS.get(_comp_category) or (
             "legacy-" + _comp_category.lower().replace(" ", "-").replace("&", "and"))
-        _comp_profile = next((p for p in _load_profiles() if p.get("key") == _comp_key), {})
+        _comp_profile = profile_by_key(_comp_key)
         _comp_target_id = _comp_profile.get("channel_id")
         max_subscribers = 0
         include_hidden_subscribers = True
@@ -303,7 +305,7 @@ with st.sidebar:
         region = "Facebook"
         language = "English"
         min_views = 0
-        _fb_profiles = [p for p in _load_profiles() if p.get("platform") == "facebook" and p.get("page_id")]
+        _fb_profiles = facebook_profiles()
         _fb_conn = None
         try:
             _fb_conn = research_db.connect()
@@ -698,8 +700,7 @@ if research_mode == "Facebook":
         st.caption("No Facebook posts imported yet. Enable a Page in the sidebar and import a Business Suite CSV export.")
     else:
         _fb_analytics = page_analytics(_fb_records)
-        _fb_names = {p["page_id"]: (p.get("display_name") or p["page_id"])
-                     for p in _load_profiles() if p.get("platform") == "facebook"}
+        _fb_names = facebook_page_names()
         st.markdown("### Page comparison")
         _fb_page_rows = [{
             "Page": _fb_names.get(pid, pid), "Page ID": pid, "Posts": a["posts"],
