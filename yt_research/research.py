@@ -25,7 +25,7 @@ from .scoring import score_results
 from .scoring import viral_score as scoring_viral_score
 
 
-def fetch_research(api_key, keywords, days, max_per_keyword, max_subscribers, min_views, region_code, language, include_hidden_subscribers, category=None):
+def fetch_research(api_key, keywords, days, max_per_keyword, max_subscribers, min_views, region_code, language, include_hidden_subscribers, category=None, apply_scoring=True):
     published_after = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds").replace("+00:00", "Z")
     raw_videos = {}
     progress = st.progress(0, text="Preparing searches…")
@@ -131,7 +131,11 @@ def fetch_research(api_key, keywords, days, max_per_keyword, max_subscribers, mi
     if df.empty:
         return df
 
-    df = score_results(df)
+    # News Lane (additive): with apply_scoring=False the caller merges
+    # several regional passes and scores the combined set once, so the
+    # original formulas run on the full cycle rather than per pass.
+    if apply_scoring:
+        df = score_results(df)
     df.attrs["video_meta"] = video_meta
     return df
 

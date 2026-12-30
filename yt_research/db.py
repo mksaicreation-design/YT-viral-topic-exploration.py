@@ -87,6 +87,12 @@ def connect(path="research.db"):
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    # News Lane (additive): snapshots gain a nullable regions column for
+    # regional provenance. CREATE TABLE IF NOT EXISTS cannot add it to a
+    # database created earlier, so migrate in place when missing.
+    _snap_cols = {r[1] for r in conn.execute("PRAGMA table_info(video_snapshots)")}
+    if "regions" not in _snap_cols:
+        conn.execute("ALTER TABLE video_snapshots ADD COLUMN regions TEXT")
     return conn
 
 
@@ -172,8 +178,8 @@ def save_results(conn, run_id, df):
                (run_id, video_id, captured_at, keyword, views, likes, comments,
                 subscribers, views_per_day, views_per_sub, viral_score,
                 viral_potential, opportunity_score, opportunity_label,
-                topic_competition)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                topic_competition, regions)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (run_id, vid, now, row.get("Keyword"),
              int(row["Views"]) if pd.notna(row.get("Views")) else None,
              None, None,
@@ -183,6 +189,7 @@ def save_results(conn, run_id, df):
              float(row["Viral score"]) if pd.notna(row.get("Viral score")) else None,
              int(row["Viral Potential Score"]) if pd.notna(row.get("Viral Potential Score")) else None,
              int(row["Opportunity Score"]) if pd.notna(row.get("Opportunity Score")) else None,
-             row.get("Opportunity label"), row.get("Topic competition")),
+             row.get("Opportunity label"), row.get("Topic competition"),
+             row.get("Regions")),
         )
     conn.commit()

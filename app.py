@@ -1,5 +1,6 @@
 import hashlib
 import os
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
@@ -15,6 +16,12 @@ from yt_research.quota import QuotaGuard, check_run_allowed, estimate_run_cost
 from yt_research.diagnostic import check_api_connection
 from yt_research.research import fetch_research
 from yt_research.clustering import add_cluster_columns
+from yt_research.news_lane import (
+    estimate_cycle_cost,
+    expand_selection,
+    merge_cycle_frames,
+    panel_for_date,
+)
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
 # (api / scoring / research / duration / profiles / db / quota). Scoring
@@ -30,6 +37,15 @@ st.caption("Discover recent YouTube videos, rank topic opportunities, create ori
 
 with st.sidebar:
     st.header("Search settings")
+    # News Lane (design approved 30 Dec 2026): a separate discovery mode
+    # with regional passes, two-tier output and its own controls below.
+    research_mode = st.radio(
+        "Research mode", ["Standard", "News lane"], horizontal=True,
+        help="Standard: one scoped search with the subscriber limit. "
+             "News lane: regional discovery passes (GB / US / Europe panels), "
+             "no subscriber cap, results separated into story signals and "
+             "production candidates.",
+    )
     api_key = st.text_input(
         "YouTube Data API v3 key",
         value=st.secrets.get("YOUTUBE_API_KEY", os.getenv("YOUTUBE_API_KEY", "")),
@@ -62,66 +78,95 @@ with st.sidebar:
                 st.error(_diag_msg)
     days = st.slider("Published within the last (days)", 1, 30, 7)
     max_per_keyword = st.slider("Results per keyword", 5, 50, 10, step=5)
-    subscriber_limit_mode = st.radio(
-        "Subscriber limit mode",
-        ["Use a limit", "No limit"],
-        horizontal=True,
-        index=0,
-        help="Choose a maximum subscriber count, or remove the subscriber limit entirely.",
-    )
-    if subscriber_limit_mode == "No limit":
-        max_subscribers = 0
-    else:
-        subscriber_limit_choice = st.selectbox(
-            "Maximum channel subscribers",
-            ["3,000 (recommended)", "1,000", "5,000", "10,000", "Custom (enter below)"],
+    if research_mode == "Standard":
+        subscriber_limit_mode = st.radio(
+            "Subscriber limit mode",
+            ["Use a limit", "No limit"],
+            horizontal=True,
             index=0,
-            help="Choose a preset limit or enter your own number below.",
+            help="Choose a maximum subscriber count, or remove the subscriber limit entirely.",
         )
-        custom_subscriber_limit = st.number_input(
-            "Custom maximum subscribers",
-            min_value=1,
-            max_value=1000000000,
-            value=3000,
-            step=500,
-            help="This field is always available when 'Use a limit' is selected. It is used only when 'Custom (enter below)' is selected.",
-        )
-        if subscriber_limit_choice == "Custom (enter below)":
-            max_subscribers = int(custom_subscriber_limit)
+        if subscriber_limit_mode == "No limit":
+            max_subscribers = 0
         else:
-            max_subscribers = int(subscriber_limit_choice.split()[0].replace(",", ""))
+            subscriber_limit_choice = st.selectbox(
+                "Maximum channel subscribers",
+                ["3,000 (recommended)", "1,000", "5,000", "10,000", "Custom (enter below)"],
+                index=0,
+                help="Choose a preset limit or enter your own number below.",
+            )
+            custom_subscriber_limit = st.number_input(
+                "Custom maximum subscribers",
+                min_value=1,
+                max_value=1000000000,
+                value=3000,
+                step=500,
+                help="This field is always available when 'Use a limit' is selected. It is used only when 'Custom (enter below)' is selected.",
+            )
+            if subscriber_limit_choice == "Custom (enter below)":
+                max_subscribers = int(custom_subscriber_limit)
+            else:
+                max_subscribers = int(subscriber_limit_choice.split()[0].replace(",", ""))
 
-    hidden_subscriber_option = st.selectbox(
-        "Channels with hidden subscriber counts",
-        [
-            "Exclude hidden subscriber channels (recommended)",
-            "Include hidden subscriber channels",
-        ],
-        index=0,
-        help="Hidden subscriber counts cannot be compared with a numeric limit. To include these channels, select No limit and then choose Include hidden subscriber channels.",
-    )
-    include_hidden_subscribers = hidden_subscriber_option.startswith("Include")
-    if include_hidden_subscribers and max_subscribers > 0:
-        st.info("Hidden-subscriber channels will be excluded while a numeric subscriber limit is active. Select No limit to include them.")
+        hidden_subscriber_option = st.selectbox(
+            "Channels with hidden subscriber counts",
+            [
+                "Exclude hidden subscriber channels (recommended)",
+                "Include hidden subscriber channels",
+            ],
+            index=0,
+            help="Hidden subscriber counts cannot be compared with a numeric limit. To include these channels, select No limit and then choose Include hidden subscriber channels.",
+        )
+        include_hidden_subscribers = hidden_subscriber_option.startswith("Include")
+        if include_hidden_subscribers and max_subscribers > 0:
+            st.info("Hidden-subscriber channels will be excluded while a numeric subscriber limit is active. Select No limit to include them.")
 
-    min_views = st.number_input("Minimum views", min_value=0, value=1000, step=500)
-    # Stage 1 improvement: default Region/Language from the channel
-    # profiles (profiles.yaml defaults: GB / English) instead of always
-    # starting at Worldwide/Any. The user can still change both freely.
-    _profile_defaults = load_defaults()
-    _region_options = ["Worldwide", "United Kingdom", "United States", "Canada", "Australia", "India"]
-    _region_default = region_label_for(_profile_defaults.get("region"))
-    region = st.selectbox(
-        "Region", _region_options,
-        index=_region_options.index(_region_default) if _region_default in _region_options else 0,
-    )
-    region_codes = {"Worldwide": None, "United Kingdom": "GB", "United States": "US", "Canada": "CA", "Australia": "AU", "India": "IN"}
-    _language_options = ["Any", "English"]
-    _language_default = language_label_for(_profile_defaults.get("language"))
-    language = st.selectbox(
-        "Search language", _language_options,
-        index=_language_options.index(_language_default) if _language_default in _language_options else 0,
-    )
+        min_views = st.number_input("Minimum views", min_value=0, value=1000, step=500)
+        # Stage 1 improvement: default Region/Language from the channel
+        # profiles (profiles.yaml defaults: GB / English) instead of always
+        # starting at Worldwide/Any. The user can still change both freely.
+        _profile_defaults = load_defaults()
+        _region_options = ["Worldwide", "United Kingdom", "United States", "Canada", "Australia", "India"]
+        _region_default = region_label_for(_profile_defaults.get("region"))
+        region = st.selectbox(
+            "Region", _region_options,
+            index=_region_options.index(_region_default) if _region_default in _region_options else 0,
+        )
+        region_codes = {"Worldwide": None, "United Kingdom": "GB", "United States": "US", "Canada": "CA", "Australia": "AU", "India": "IN"}
+        _language_options = ["Any", "English"]
+        _language_default = language_label_for(_profile_defaults.get("language"))
+        language = st.selectbox(
+            "Search language", _language_options,
+            index=_language_options.index(_language_default) if _language_default in _language_options else 0,
+        )
+
+    else:
+        st.markdown("**News lane regions**")
+        _nl_gb = st.checkbox("United Kingdom (GB)", value=True)
+        _nl_us = st.checkbox("United States (US)", value=False)
+        _nl_eu = st.checkbox("Europe (rotating panel)", value=False)
+        _nl_panel = panel_for_date(datetime.now().timetuple().tm_yday)
+        if _nl_eu:
+            _panel_choice = st.selectbox(
+                "Europe panel",
+                ["Panel 1", "Panel 2", "Panel 3", "All panels (full sweep)"],
+                index=_nl_panel - 1,
+                help="Mode B rotates 13 countries per panel, covering Europe every 3 cycles. "
+                     "The full sweep costs about 7,878 units for two keywords at 10 results each.",
+            )
+            _nl_panel = None if _panel_choice.startswith("All") else int(_panel_choice.split()[1])
+        _nl_selection = ({"GB"} if _nl_gb else set()) | ({"US"} if _nl_us else set()) | ({"EUROPE"} if _nl_eu else set())
+        _nl_countries = expand_selection(_nl_selection, _nl_panel)
+        max_subscribers = 0
+        include_hidden_subscribers = True
+        region = "News lane"
+        language = "English"
+        min_views = st.number_input("Minimum views", min_value=0, value=100, step=50)
+        st.caption(
+            "News lane discovery: no subscriber cap, hidden counts included, English relevance. "
+            f"Countries this cycle: {', '.join(_nl_countries) if _nl_countries else 'none selected'}. "
+            "Standard news configuration: 3 days, minimum views 100."
+        )
 
 st.subheader("1. Choose a topic category")
 categories = _CATEGORY_NAMES
@@ -155,7 +200,12 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
         st.error("Add at least one keyword.")
     else:
         # Phase A: quota estimate + guard run BEFORE any API call is made.
-        estimated_cost = estimate_run_cost(len(keywords), max_per_keyword)
+        # News Lane: the guard clears the WHOLE cycle's combined estimate
+        # (all regional passes) before the first search runs.
+        if research_mode == "News lane":
+            estimated_cost = estimate_cycle_cost(len(keywords), max_per_keyword, _nl_countries)
+        else:
+            estimated_cost = estimate_run_cost(len(keywords), max_per_keyword)
         st.caption(f"Estimated YouTube API cost for this run: ~{estimated_cost} units (free daily quota: 10,000; guard cap: 9,000).")
         _quota_conn = None
         _quota_guard = None
@@ -175,6 +225,47 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
         _allowed, _quota_msg = check_run_allowed(_quota_conn, estimated_cost)
         if not _allowed:
             st.error(_quota_msg)
+        elif research_mode == "News lane":
+            try:
+                _frames = {}
+                _per_country_cost = estimate_run_cost(len(keywords), max_per_keyword)
+                for _country in _nl_countries:
+                    with st.spinner(f"Searching {_country}…"):
+                        _frames[_country] = fetch_research(
+                            api_key.strip(), keywords, days, max_per_keyword, 0,
+                            int(min_views), _country, "English", True,
+                            category=selected_category, apply_scoring=False)
+                    # Actual consumption is recorded per country, as each
+                    # pass completes (same per-run accounting as Standard).
+                    if _quota_guard is not None:
+                        _quota_guard.record(_per_country_cost)
+                result_df, _nl_meta = merge_cycle_frames(_frames)
+                st.session_state["viral_results"] = result_df
+                st.session_state["viral_category"] = selected_category
+                if result_df.empty:
+                    st.warning("No videos matched these filters. Try a longer date range, lower minimum views, or broader keywords.")
+                else:
+                    st.success(f"News lane: found {len(result_df):,} matching videos across {len(_nl_countries)} region pass(es) for {selected_category}.")
+                    try:
+                        if _quota_conn is not None:
+                            _profile_key = _PROFILE_KEYS.get(selected_category) or (
+                                "legacy-" + selected_category.lower().replace(" ", "-").replace("&", "and"))
+                            research_db.ensure_profile(_quota_conn, _profile_key, selected_category)
+                            _run_id = research_db.start_run(
+                                _quota_conn, _profile_key,
+                                {"mode": "news-lane", "regions": _nl_countries,
+                                 "days": days, "max_per_keyword": max_per_keyword,
+                                 "min_views": int(min_views)},
+                                estimated_cost)
+                            research_db.save_results(_quota_conn, _run_id, result_df)
+                            research_db.finish_run(_quota_conn, _run_id)
+                    except Exception:
+                        pass
+            except RuntimeError as exc:
+                st.error(f"YouTube API error: {exc}")
+                st.caption("Check that YouTube Data API v3 is enabled, the key is valid, and your Google Cloud project has quota remaining.")
+            except Exception:
+                st.error("Unexpected error: the run stopped safely and no results were changed. If it repeats, note the steps taken and report it.")
         else:
             try:
                 with st.spinner("Collecting YouTube video and channel data…"):
@@ -254,6 +345,15 @@ if isinstance(results, pd.DataFrame) and not results.empty:
     _filtered = add_cluster_columns(results)
     if format_choice != "All formats" and "Format" in results.columns:
         _filtered = _filtered[_filtered["Format"] == {"Shorts": "short", "Long": "long", "Unknown": "unknown"}[format_choice]]
+    if "Language" in results.columns:
+        language_choice = st.selectbox(
+            "Language (post-filter)",
+            ["All languages", "English", "Uncertain", "Non-English"],
+            help="News lane post-filter, applied per result independently of region. "
+                 "Uncertain results are always retained in the data and flagged.",
+        )
+        if language_choice != "All languages":
+            _filtered = _filtered[_filtered["Language"] == {"English": "english", "Uncertain": "uncertain", "Non-English": "non_english"}[language_choice]]
     shown = _filtered.sort_values(col, ascending=asc, na_position="last").reset_index(drop=True)
     a, b, c, d = st.columns(4)
     a.metric("Videos", f"{len(shown):,}")
@@ -261,6 +361,24 @@ if isinstance(results, pd.DataFrame) and not results.empty:
     c.metric("Median views/day", f"{shown['Views/day'].median():,.0f}")
     ratios = shown["Views/subscribers"].dropna()
     d.metric("Median views/subscribers", f"{ratios.median():.2f}×" if not ratios.empty else "N/A")
+    if "Regions" in shown.columns:
+        st.markdown("### News lane — regional coverage")
+        _coverage_rows = []
+        for _grp in ["GB", "US", "EUROPE"]:
+            _sub = shown[shown["Region groups"].str.contains(_grp, regex=False)]
+            if not _sub.empty:
+                _coverage_rows.append({
+                    "Region group": _grp,
+                    "Videos": len(_sub),
+                    "English": int((_sub["Language"] == "english").sum()),
+                    "Uncertain (kept, flagged)": int((_sub["Language"] == "uncertain").sum()),
+                    "Non-English": int((_sub["Language"] == "non_english").sum()),
+                    "Production candidates": int((_sub["Tier"] == "candidate").sum()),
+                    "Story signals": int((_sub["Tier"] == "signal").sum()),
+                })
+        if _coverage_rows:
+            st.dataframe(pd.DataFrame(_coverage_rows), use_container_width=True, hide_index=True)
+        st.caption("Production candidates (3,000 subscribers or fewer, count visible) are what a small channel can win with; story signals are the news itself, mostly from big channels.")
     st.markdown("### Topic ideas ranked by opportunity")
     st.caption(
         "Scores are estimates relative to this search result set, not official YouTube metrics. "
@@ -309,11 +427,18 @@ if isinstance(results, pd.DataFrame) and not results.empty:
         _table["Format"] = "Unknown"
     _table["Format"] = _table["Format"].map(
         {"short": "Shorts", "long": "Long", "unknown": "Unknown"}).fillna(_table["Format"])
+    _cols = ["Title", "Channel", "Topic", "Format", "Story cluster", "Cluster size",
+             "Published", "Views", "Views/day", "Subscribers",
+             "Views/subscribers", "Viral score", "Viral Potential Score",
+             "Topic competition", "Opportunity Score", "Opportunity label", "URL"]
+    if "Regions" in _table.columns:
+        _cols = ["Title", "Channel", "Tier", "Language", "Regions", "Region groups",
+                 "Keywords found", "Topic", "Format", "Story cluster", "Cluster size",
+                 "Published", "Views", "Views/day", "Subscribers",
+                 "Views/subscribers", "Viral score", "Viral Potential Score",
+                 "Topic competition", "Opportunity Score", "Opportunity label", "URL"]
     st.dataframe(
-        _table[["Title", "Channel", "Topic", "Format", "Story cluster", "Cluster size",
-                "Published", "Views", "Views/day", "Subscribers",
-                "Views/subscribers", "Viral score", "Viral Potential Score",
-                "Topic competition", "Opportunity Score", "Opportunity label", "URL"]],
+        _table[_cols],
         use_container_width=True, hide_index=True,
         column_config={
             "URL": st.column_config.LinkColumn("Watch", display_text="Open video"),
