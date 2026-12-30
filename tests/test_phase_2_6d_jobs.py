@@ -439,3 +439,28 @@ def test_commands_create_enable_and_news_lane_refusal():
         assert out[0]["outcome"] == "rejected:news_lane_excluded", out
         assert research_db.get_job(conn, "nl-job")["enabled"] == 0
         conn.close()
+
+
+def test_commands_apply_in_issued_order_not_filename_order():
+    """Regression (live pilot, 30 Dec 2026): the enable command's UUID
+    filename sorted before the create's, so filename order rejected
+    the enable as unknown_job. Commands must apply in issued order."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path, conn = _db(tmp)
+        files = FakeRepoFiles()
+        create = _cmd("zzzzzzzz-create-nonce", NOW, type="create",
+                      job_key="curious-standard-weekly",
+                      kind="standard_research",
+                      profile_key="curious-explorer",
+                      params=PARAMS, cadence=CADENCE, created_by="owner")
+        enable = _cmd("aaaaaaaa-enable-nonce",
+                      NOW + timedelta(seconds=5), type="enable",
+                      job_key="curious-standard-weekly")
+        _file_command(files, create)
+        _file_command(files, enable)
+        out = jt.process_commands(conn, files, NOW)
+        assert [r["outcome"] for r in out] == ["created_disabled",
+                                               "enabled"], out
+        assert research_db.get_job(
+            conn, "curious-standard-weekly")["enabled"] == 1
+        conn.close()

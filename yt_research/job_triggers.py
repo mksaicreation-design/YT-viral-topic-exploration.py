@@ -401,6 +401,27 @@ def claim_execution(db_path, job, window, now, trigger_source="claude_scheduler"
         conn.close()
 
 
+def _ordered_docs(files, dir_path, prefix):
+    """(name, text, doc) for each channel file, ordered by the
+    document's issued_at (then nonce) — channel files are applied in
+    the order they were ISSUED, never in filename order (UUID names
+    carry no chronology; a create must land before its enable even
+    when the enable's filename sorts first). Unparseable documents
+    sort last, in filename order, and are rejected on validation."""
+    items = []
+    for name in files.list_names(dir_path):
+        if not name.startswith(prefix) or not name.endswith(".json"):
+            continue
+        text = files.read(f"{dir_path}/{name}")
+        doc, _err = _load_doc(text)
+        issued = _parse_ts((doc or {}).get("issued_at"))
+        nonce = (doc or {}).get("nonce") or name
+        items.append((issued or datetime.max.replace(
+            tzinfo=timezone.utc), str(nonce), name, text, doc))
+    items.sort(key=lambda t: (t[0], t[1], t[2]))
+    return [(name, text, doc) for _i, _n, name, text, doc in items]
+
+
 # --------------------------------------------------------------------------
 # Processing engine (triggers + commands)
 # --------------------------------------------------------------------------
@@ -434,11 +455,8 @@ def process_triggers(conn, db_path, files, now, execute):
     research for a claimed job and returns (run_id, quota_cost); it
     raises QuotaRefused for a guard refusal. Returns result dicts."""
     results = []
-    for name in files.list_names(PENDING_DIR):
-        if not name.startswith("trigger-") or not name.endswith(".json"):
-            continue
-        text = files.read(f"{PENDING_DIR}/{name}")
-        doc, err = _load_doc(text)
+    for name, text, doc in _ordered_docs(files, PENDING_DIR, "trigger-"):
+        err = None if doc is not None else "malformed_json"
         nonce = (doc or {}).get("nonce") or name[len("trigger-"):-len(".json")]
         if err:
             results.append({"nonce": nonce, "outcome": f"rejected:{err}"})
@@ -542,11 +560,8 @@ def process_commands(conn, files, now):
     Every job is created DISABLED (the db helper enforces it); enabling
     a news_lane job is refused (excluded from this phase)."""
     results = []
-    for name in files.list_names(COMMANDS_DIR):
-        if not name.startswith("command-") or not name.endswith(".json"):
-            continue
-        text = files.read(f"{COMMANDS_DIR}/{name}")
-        doc, err = _load_doc(text)
+    for name, text, doc in _ordered_docs(files, COMMANDS_DIR, "command-"):
+        err = None if doc is not None else "malformed_json"
         nonce = (doc or {}).get("nonce") or name[len("command-"):-len(".json")]
         if err:
             results.append({"nonce": nonce, "outcome": f"rejected:{err}"})
