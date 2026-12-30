@@ -44,6 +44,28 @@ from yt_research.facebook_import import (
     parse_snapshot,
     youtube_to_facebook_gaps,
 )
+from yt_research.github_store import (
+    GitHubConflict,
+    GitHubSnapshotStore,
+    GitHubStoreError,
+)
+
+# Durable Facebook snapshots live in this PRIVATE repository only.
+_GH_SNAPSHOT_OWNER = "mksaicreation-design"
+_GH_SNAPSHOT_REPO = "facebook-automation-system"
+
+
+def _github_snapshot_store():
+    """GitHub snapshot store when a token is configured in the app's
+    Secrets (key: github_snapshots_token); None otherwise, in which case
+    snapshot downloads remain the manual persistence path."""
+    try:
+        token = st.secrets.get("github_snapshots_token", "")
+    except Exception:
+        token = ""
+    if not token:
+        return None
+    return GitHubSnapshotStore(_GH_SNAPSHOT_OWNER, _GH_SNAPSHOT_REPO, token)
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
 # (api / scoring / research / duration / profiles / db / quota). Scoring
@@ -332,10 +354,38 @@ with st.sidebar:
                         for _record in _parsed["records"]:
                             research_db.upsert_fb_post(_fb_conn, _record)
                             research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
-                        st.session_state["fb_snapshot_files"] = build_snapshot(_parsed["records"], {"filename": _fb_file.name})
+                        _snap_files = build_snapshot(_parsed["records"], {"filename": _fb_file.name})
+                        st.session_state["fb_snapshot_files"] = _snap_files
                         st.session_state["fb_last_import"] = {
                             "imported": _parsed["imported"], "duplicates": _dups,
                             "rejected": _parsed["rejected"], "warnings": _parsed["warnings"]}
+                        # Durable persistence: automatic GitHub write-back
+                        # when a token is configured; downloads are the
+                        # fallback and are always offered in the main panel.
+                        _snap_name = f"import-{_import_id:06d}"
+                        _gh_store = _github_snapshot_store()
+                        if _gh_store is None:
+                            st.session_state["fb_github_status"] = (
+                                "not_configured",
+                                "GitHub persistence is not configured — download both snapshot files "
+                                "from the main panel and keep them in the private facebook-automation-system repo.")
+                        else:
+                            try:
+                                _gh_store.save_snapshot(_snap_name, _snap_files)
+                                st.session_state["fb_github_status"] = (
+                                    "saved",
+                                    f"Snapshot {_snap_name} saved automatically to the private "
+                                    "facebook-automation-system repo (fb-snapshots/).")
+                            except GitHubConflict:
+                                st.session_state["fb_github_status"] = (
+                                    "conflict",
+                                    f"A different snapshot named {_snap_name} already exists on GitHub and was "
+                                    "NOT overwritten. Download both files from the main panel and keep them safely.")
+                            except GitHubStoreError as exc:
+                                st.session_state["fb_github_status"] = (
+                                    "failed",
+                                    f"Automatic GitHub save failed: {exc} Your import is stored for this "
+                                    "session — download both snapshot files from the main panel so it is not lost.")
                         st.rerun()
             st.markdown("**Restore from a saved snapshot**")
             _snap_posts = st.file_uploader("Snapshot posts.csv", type=["csv"], key="fb_snap_posts")
@@ -364,11 +414,43 @@ with st.sidebar:
                     st.success(f"Snapshot restored: {len(_records)} posts ({_dups} already present).")
                 except Exception as exc:
                     st.error(f"Snapshot restore failed: {exc}")
+            st.markdown("**Restore from GitHub**")
+            _gh_store = _github_snapshot_store()
+            if _gh_store is None:
+                st.caption("Not configured — when a github_snapshots_token is added to the app's Secrets, "
+                           "snapshots are saved automatically and can be restored from here after any reboot.")
+            else:
+                try:
+                    _gh_names = _gh_store.list_snapshots()
+                except GitHubStoreError as exc:
+                    _gh_names = []
+                    st.error(f"Could not list snapshots on GitHub: {exc}")
+                if _gh_names:
+                    _gh_choice = st.selectbox("Saved snapshots (private repo)", options=_gh_names,
+                                              index=len(_gh_names) - 1, key="fb_gh_snapshot")
+                    if st.button("Restore this snapshot from GitHub"):
+                        try:
+                            _records, _manifest = parse_snapshot(_gh_store.load_snapshot(_gh_choice))
+                            _restore_pages = _manifest.get("page_ids") or []
+                            _existing = {r[0] for r in _fb_conn.execute("SELECT post_id FROM fb_posts").fetchall()}
+                            _dups = sum(1 for r in _records if r["post_id"] in _existing)
+                            _import_id = research_db.record_fb_import(
+                                _fb_conn, ",".join(_restore_pages), "snapshot-restore",
+                                f"github:{_gh_choice}", len(_records), _dups, 0, "complete", [])
+                            for _record in _records:
+                                research_db.upsert_fb_post(_fb_conn, _record)
+                                research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
+                            st.success(f"Snapshot {_gh_choice} restored from GitHub: "
+                                       f"{len(_records)} posts ({_dups} already present).")
+                        except Exception as exc:
+                            st.error(f"GitHub restore failed: {exc}")
+                else:
+                    st.caption("No snapshots found in the private repo yet.")
             try:
                 _fb_conn.close()
             except Exception:
                 pass
-        st.caption("Manual imports only: this mode never calls the Facebook API, uses no tokens and cannot publish. Download each import's snapshot from the main panel and keep it in the private facebook-automation-system repo — snapshots are the durable record that survives app reboots.")
+        st.caption("Manual imports only: this mode never calls the Facebook API and cannot publish. Snapshots are the durable record that survives app reboots — saved automatically to the private facebook-automation-system repo when GitHub persistence is configured, otherwise download both files from the main panel after each import.")
 
 st.subheader("1. Choose a topic category")
 categories = _CATEGORY_NAMES
@@ -586,6 +668,17 @@ if research_mode == "Facebook":
                    f"{_fb_last['duplicates']} duplicates skipped, {_fb_last['rejected']} rejected.")
         for _w in _fb_last.get("warnings", []):
             st.warning(_w)
+    _gh_status = st.session_state.get("fb_github_status")
+    if _gh_status:
+        _kind, _msg = _gh_status
+        if _kind == "saved":
+            st.success(_msg)
+        elif _kind == "conflict":
+            st.warning(_msg)
+        elif _kind == "failed":
+            st.error(_msg)
+        else:
+            st.caption(_msg)
     _fb_files = st.session_state.get("fb_snapshot_files")
     if _fb_files:
         _sc1, _sc2 = st.columns(2)
