@@ -418,7 +418,8 @@ with st.sidebar:
                         _records = _parsed_snap["records"]
                         _restore_pages = sorted({r["page_id"] for r in _records})
                     _import_id, _added, _dups = research_db.restore_fb_records(
-                        _fb_conn, _records, ",".join(_restore_pages), "posts.csv")
+                        _fb_conn, _records, ",".join(_restore_pages), "posts.csv",
+                        timestamp=(_manifest.get("exported_at") if _snap_manifest is not None else None))
                     st.success(f"Snapshot restored: {len(_records)} posts ({_dups} already present).")
                 except Exception as exc:
                     st.error(f"Snapshot restore failed: {exc}")
