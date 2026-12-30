@@ -32,6 +32,40 @@ from yt_research.competitors import (
     run_competitor_cycle,
     to_csv_text,
 )
+from yt_research.facebook_import import (
+    CANONICAL_COLUMNS,
+    METRIC_COLUMNS,
+    build_snapshot,
+    cross_page_gaps,
+    engagement_of,
+    export_csv,
+    page_analytics,
+    parse_facebook_csv,
+    parse_snapshot,
+    youtube_to_facebook_gaps,
+)
+from yt_research.github_store import (
+    GitHubConflict,
+    GitHubSnapshotStore,
+    GitHubStoreError,
+)
+
+# Durable Facebook snapshots live in this PRIVATE repository only.
+_GH_SNAPSHOT_OWNER = "mksaicreation-design"
+_GH_SNAPSHOT_REPO = "facebook-automation-system"
+
+
+def _github_snapshot_store():
+    """GitHub snapshot store when a token is configured in the app's
+    Secrets (key: github_snapshots_token); None otherwise, in which case
+    snapshot downloads remain the manual persistence path."""
+    try:
+        token = st.secrets.get("github_snapshots_token", "")
+    except Exception:
+        token = ""
+    if not token:
+        return None
+    return GitHubSnapshotStore(_GH_SNAPSHOT_OWNER, _GH_SNAPSHOT_REPO, token)
 
 # Phase A (29 Dec 2026): the research logic lives in the yt_research package
 # (api / scoring / research / duration / profiles / db / quota). Scoring
@@ -50,13 +84,15 @@ with st.sidebar:
     # News Lane (design approved 30 Dec 2026): a separate discovery mode
     # with regional passes, two-tier output and its own controls below.
     research_mode = st.radio(
-        "Research mode", ["Standard", "News lane", "Competitor"], horizontal=True,
+        "Research mode", ["Standard", "News lane", "Competitor", "Facebook"], horizontal=True,
         help="Standard: one scoped search with the subscriber limit. "
              "News lane: regional discovery passes (GB / US / Europe panels), "
              "no subscriber cap, results separated into story signals and "
              "production candidates. "
              "Competitor: watchlist channel analysis via uploads playlists "
-             "(no search calls), benchmarked against your own channel.",
+             "(no search calls), benchmarked against your own channel. "
+             "Facebook: manual CSV import of your own Pages' Business Suite "
+             "exports — no API, no tokens.",
     )
     api_key = st.text_input(
         "YouTube Data API v3 key",
@@ -179,7 +215,7 @@ with st.sidebar:
             f"Countries this cycle: {', '.join(_nl_countries) if _nl_countries else 'none selected'}. "
             "Standard news configuration: 3 days, minimum views 100."
         )
-    else:
+    elif research_mode == "Competitor":
         # Phase 2.4 — Competitor mode: watchlist management for the
         # profile chosen in step 1 (its key comes from the category map).
         _comp_category = st.session_state.get("category_select", _DEFAULT_CATEGORY)
@@ -259,6 +295,162 @@ with st.sidebar:
             st.caption("This profile has no channel ID in profiles.yaml, so benchmarking is unavailable; the cycle will cover competitors only.")
             _comp_include_target = False
         st.caption("Competitor cycles use uploads playlists and batched statistics — no search calls. Cost is a few units per channel.")
+    else:
+        # Phase 2.5a — Facebook mode: Page manager + CSV import panel.
+        # Manual imports ONLY — no Graph API, no tokens, no publishing.
+        max_subscribers = 0
+        include_hidden_subscribers = True
+        region = "Facebook"
+        language = "English"
+        min_views = 0
+        _fb_profiles = [p for p in _load_profiles() if p.get("platform") == "facebook" and p.get("page_id")]
+        _fb_conn = None
+        try:
+            _fb_conn = research_db.connect()
+            for _p in _fb_profiles:
+                research_db.ensure_fb_page(_fb_conn, _p["page_id"], _p.get("key"), _p.get("display_name"))
+        except Exception:
+            _fb_conn = None
+        st.markdown("**Facebook Page Manager**")
+        if _fb_conn is None:
+            st.caption("Page storage is unavailable right now; Facebook imports are disabled.")
+            _fb_pages = []
+        else:
+            _fb_pages = research_db.list_fb_pages(_fb_conn)
+            _fb_by_id = {p["page_id"]: p for p in _fb_pages}
+            for _p in _fb_profiles:
+                _reg = _fb_by_id.get(_p["page_id"], {})
+                _enabled = bool(_reg.get("enabled"))
+                _cols = st.columns([4, 1])
+                _cols[0].caption(f"{_p.get('display_name')} · ID {_p['page_id']} · {'enabled' if _enabled else 'disabled'}")
+                if _cols[1].button("Disable" if _enabled else "Enable", key=f"fb_toggle_{_p['page_id']}"):
+                    research_db.set_fb_page_enabled(_fb_conn, _p["page_id"], not _enabled)
+                    st.rerun()
+            _fb_enabled_pages = [p for p in _fb_pages if p["enabled"]]
+            st.markdown("**Import CSV (Business Suite export)**")
+            if not _fb_enabled_pages:
+                st.caption("Enable at least one Page above before importing.")
+            else:
+                _fb_target = st.selectbox(
+                    "Page this file belongs to",
+                    options=[p["page_id"] for p in _fb_enabled_pages],
+                    format_func=lambda pid: next((f"{p['name']} ({pid})" for p in _fb_enabled_pages if p["page_id"] == pid), pid),
+                    key="fb_target_page")
+                _fb_file = st.file_uploader("Business Suite CSV export", type=["csv"], key="fb_csv_upload")
+                if _fb_file is not None and st.button("Import this CSV"):
+                    _parsed = parse_facebook_csv(_fb_file.getvalue(), _fb_target, _fb_file.name)
+                    if not _parsed["ok"]:
+                        research_db.record_fb_import(_fb_conn, _fb_target, "csv", _fb_file.name,
+                                                     0, 0, 0, "failed", [_parsed["error"]])
+                        st.error(_parsed["error"])
+                    else:
+                        _existing = {r[0] for r in _fb_conn.execute("SELECT post_id FROM fb_posts").fetchall()}
+                        _dups = sum(1 for r in _parsed["records"] if r["post_id"] in _existing)
+                        _import_id = research_db.record_fb_import(
+                            _fb_conn, _fb_target, "csv", _fb_file.name, _parsed["imported"],
+                            _dups, _parsed["rejected"],
+                            "complete" if _parsed["rejected"] == 0 else "partial",
+                            _parsed["warnings"])
+                        for _record in _parsed["records"]:
+                            research_db.upsert_fb_post(_fb_conn, _record)
+                            research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
+                        _snap_files = build_snapshot(_parsed["records"], {"filename": _fb_file.name})
+                        st.session_state["fb_snapshot_files"] = _snap_files
+                        st.session_state["fb_last_import"] = {
+                            "imported": _parsed["imported"], "duplicates": _dups,
+                            "rejected": _parsed["rejected"], "warnings": _parsed["warnings"]}
+                        # Durable persistence: automatic GitHub write-back
+                        # when a token is configured; downloads are the
+                        # fallback and are always offered in the main panel.
+                        _snap_name = f"import-{_import_id:06d}"
+                        _gh_store = _github_snapshot_store()
+                        if _gh_store is None:
+                            st.session_state["fb_github_status"] = (
+                                "not_configured",
+                                "GitHub persistence is not configured — download both snapshot files "
+                                "from the main panel and keep them in the private facebook-automation-system repo.")
+                        else:
+                            try:
+                                _gh_store.save_snapshot(_snap_name, _snap_files)
+                                st.session_state["fb_github_status"] = (
+                                    "saved",
+                                    f"Snapshot {_snap_name} saved automatically to the private "
+                                    "facebook-automation-system repo (fb-snapshots/).")
+                            except GitHubConflict:
+                                st.session_state["fb_github_status"] = (
+                                    "conflict",
+                                    f"A different snapshot named {_snap_name} already exists on GitHub and was "
+                                    "NOT overwritten. Download both files from the main panel and keep them safely.")
+                            except GitHubStoreError as exc:
+                                st.session_state["fb_github_status"] = (
+                                    "failed",
+                                    f"Automatic GitHub save failed: {exc} Your import is stored for this "
+                                    "session — download both snapshot files from the main panel so it is not lost.")
+                        st.rerun()
+            st.markdown("**Restore from a saved snapshot**")
+            _snap_posts = st.file_uploader("Snapshot posts.csv", type=["csv"], key="fb_snap_posts")
+            _snap_manifest = st.file_uploader("Snapshot manifest.json (optional, verifies integrity)", type=["json"], key="fb_snap_manifest")
+            if _snap_posts is not None and st.button("Restore snapshot"):
+                try:
+                    if _snap_manifest is not None:
+                        _records, _manifest = parse_snapshot({
+                            "posts.csv": _snap_posts.getvalue().decode("utf-8-sig"),
+                            "manifest.json": _snap_manifest.getvalue().decode("utf-8-sig")})
+                        _restore_pages = _manifest.get("page_ids") or []
+                    else:
+                        _parsed_snap = parse_facebook_csv(_snap_posts.getvalue(), "", "snapshot posts.csv")
+                        if not _parsed_snap["ok"]:
+                            raise ValueError(_parsed_snap["error"])
+                        _records = _parsed_snap["records"]
+                        _restore_pages = sorted({r["page_id"] for r in _records})
+                    _existing = {r[0] for r in _fb_conn.execute("SELECT post_id FROM fb_posts").fetchall()}
+                    _dups = sum(1 for r in _records if r["post_id"] in _existing)
+                    _import_id = research_db.record_fb_import(
+                        _fb_conn, ",".join(_restore_pages), "snapshot-restore", "posts.csv",
+                        len(_records), _dups, 0, "complete", [])
+                    for _record in _records:
+                        research_db.upsert_fb_post(_fb_conn, _record)
+                        research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
+                    st.success(f"Snapshot restored: {len(_records)} posts ({_dups} already present).")
+                except Exception as exc:
+                    st.error(f"Snapshot restore failed: {exc}")
+            st.markdown("**Restore from GitHub**")
+            _gh_store = _github_snapshot_store()
+            if _gh_store is None:
+                st.caption("Not configured — when a github_snapshots_token is added to the app's Secrets, "
+                           "snapshots are saved automatically and can be restored from here after any reboot.")
+            else:
+                try:
+                    _gh_names = _gh_store.list_snapshots()
+                except GitHubStoreError as exc:
+                    _gh_names = []
+                    st.error(f"Could not list snapshots on GitHub: {exc}")
+                if _gh_names:
+                    _gh_choice = st.selectbox("Saved snapshots (private repo)", options=_gh_names,
+                                              index=len(_gh_names) - 1, key="fb_gh_snapshot")
+                    if st.button("Restore this snapshot from GitHub"):
+                        try:
+                            _records, _manifest = parse_snapshot(_gh_store.load_snapshot(_gh_choice))
+                            _restore_pages = _manifest.get("page_ids") or []
+                            _existing = {r[0] for r in _fb_conn.execute("SELECT post_id FROM fb_posts").fetchall()}
+                            _dups = sum(1 for r in _records if r["post_id"] in _existing)
+                            _import_id = research_db.record_fb_import(
+                                _fb_conn, ",".join(_restore_pages), "snapshot-restore",
+                                f"github:{_gh_choice}", len(_records), _dups, 0, "complete", [])
+                            for _record in _records:
+                                research_db.upsert_fb_post(_fb_conn, _record)
+                                research_db.save_fb_snapshot_row(_fb_conn, _import_id, _record)
+                            st.success(f"Snapshot {_gh_choice} restored from GitHub: "
+                                       f"{len(_records)} posts ({_dups} already present).")
+                        except Exception as exc:
+                            st.error(f"GitHub restore failed: {exc}")
+                else:
+                    st.caption("No snapshots found in the private repo yet.")
+            try:
+                _fb_conn.close()
+            except Exception:
+                pass
+        st.caption("Manual imports only: this mode never calls the Facebook API and cannot publish. Snapshots are the durable record that survives app reboots — saved automatically to the private facebook-automation-system repo when GitHub persistence is configured, otherwise download both files from the main panel after each import.")
 
 st.subheader("1. Choose a topic category")
 categories = _CATEGORY_NAMES
@@ -286,7 +478,9 @@ st.subheader("2. Search and analyse")
 st.write(f"Selected category: **{selected_category}** · Keywords: **{len(keywords)}**")
 
 if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_width=True):
-    if not api_key.strip():
+    if research_mode == "Facebook":
+        st.info("Facebook mode works from CSV imports — use the Import CSV panel in the sidebar. This button runs YouTube research only.")
+    elif not api_key.strip():
         st.error("Enter a YouTube Data API v3 key in the sidebar first.")
     elif not keywords:
         st.error("Add at least one keyword.")
@@ -462,6 +656,109 @@ if st.button("🔎 Fetch viral topic candidates", type="primary", use_container_
                 # Phase 2.2 (P1): generic message only — a raw exception can
                 # embed the request URL, which carries the API key.
                 st.error("Unexpected error: the run stopped safely and no results were changed. If it repeats, note the steps taken and report it.")
+
+# Phase 2.5a — Facebook import results (manual CSV data only; kept fully
+# separate from the YouTube result sets).
+if research_mode == "Facebook":
+    st.divider()
+    st.subheader("Facebook Import — your Pages' imported data")
+    _fb_last = st.session_state.get("fb_last_import")
+    if _fb_last:
+        st.success(f"Last import: {_fb_last['imported']} posts imported, "
+                   f"{_fb_last['duplicates']} duplicates skipped, {_fb_last['rejected']} rejected.")
+        for _w in _fb_last.get("warnings", []):
+            st.warning(_w)
+    _gh_status = st.session_state.get("fb_github_status")
+    if _gh_status:
+        _kind, _msg = _gh_status
+        if _kind == "saved":
+            st.success(_msg)
+        elif _kind == "conflict":
+            st.warning(_msg)
+        elif _kind == "failed":
+            st.error(_msg)
+        else:
+            st.caption(_msg)
+    _fb_files = st.session_state.get("fb_snapshot_files")
+    if _fb_files:
+        _sc1, _sc2 = st.columns(2)
+        _sc1.download_button("Download snapshot posts.csv (durable record)",
+                             _fb_files["posts.csv"], file_name="posts.csv", mime="text/csv")
+        _sc2.download_button("Download snapshot manifest.json",
+                             _fb_files["manifest.json"], file_name="manifest.json", mime="application/json")
+        st.caption("Keep these two files together in the private facebook-automation-system repo (fb-snapshots/). After any app reboot, restore from them in the sidebar — the app's own database is temporary.")
+    try:
+        _fb_view_conn = research_db.connect()
+        _fb_records = research_db.load_fb_posts(_fb_view_conn)
+        _fb_imports = research_db.list_fb_imports(_fb_view_conn)
+        _fb_view_conn.close()
+    except Exception:
+        _fb_records, _fb_imports = [], []
+    if not _fb_records:
+        st.caption("No Facebook posts imported yet. Enable a Page in the sidebar and import a Business Suite CSV export.")
+    else:
+        _fb_analytics = page_analytics(_fb_records)
+        _fb_names = {p["page_id"]: (p.get("display_name") or p["page_id"])
+                     for p in _load_profiles() if p.get("platform") == "facebook"}
+        st.markdown("### Page comparison")
+        _fb_page_rows = [{
+            "Page": _fb_names.get(pid, pid), "Page ID": pid, "Posts": a["posts"],
+            "Posts/week": a["posts_per_week"],
+            "Reach (posts with data)": a["metrics"]["reach"]["posts_with_data"],
+            "Total reach": a["metrics"]["reach"]["total"],
+            "Total reactions": a["metrics"]["reactions"]["total"],
+            "Best post": (a["best_post"] or {}).get("title"),
+        } for pid, a in _fb_analytics.items()]
+        st.dataframe(pd.DataFrame(_fb_page_rows), use_container_width=True, hide_index=True)
+        st.caption("Blank totals mean the metric was missing from the export for every post — missing is never shown as zero.")
+        st.markdown("### Imported posts (latest metrics per post)")
+        _fb_table = pd.DataFrame(_fb_records)
+        _fb_table["Engagement"] = _fb_table.apply(
+            lambda r: engagement_of({m: r[m] for m in ("reactions", "comments", "shares")}), axis=1)
+        st.dataframe(_fb_table[["created_time", "page_id", "post_type", "title", "reach",
+                                "reactions", "comments", "shares", "video_views", "Engagement", "permalink"]],
+                     use_container_width=True, hide_index=True)
+        st.markdown("### Format comparison")
+        _fmt_rows = [{"Page": _fb_names.get(pid, pid), "Format": fmt, "Posts": b["count"],
+                      "Median engagement": b["median_engagement"]}
+                     for pid, a in _fb_analytics.items() for fmt, b in a["formats"].items()]
+        if _fmt_rows:
+            st.dataframe(pd.DataFrame(_fmt_rows), use_container_width=True, hide_index=True)
+        st.markdown("### Content gaps across your Pages")
+        _fb_gaps = cross_page_gaps(_fb_records)
+        _gap_rows = [{"Page missing the topic": _fb_names.get(pid, pid), **g}
+                     for pid, gaps in _fb_gaps.items() for g in gaps]
+        if _gap_rows:
+            st.dataframe(pd.DataFrame(_gap_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No cross-Page gaps found in the imported data yet — every clustered topic appears on every Page, or there is too little data to cluster.")
+        _yt_results = st.session_state.get("viral_results")
+        if isinstance(_yt_results, pd.DataFrame) and not _yt_results.empty:
+            st.markdown("### YouTube research topics not yet on Facebook")
+            _yt_gap_rows = youtube_to_facebook_gaps(_fb_records, _yt_results)
+            if _yt_gap_rows:
+                st.dataframe(pd.DataFrame(_yt_gap_rows), use_container_width=True, hide_index=True)
+            else:
+                st.caption("Every YouTube research topic cluster has a matching Facebook post in the imported data.")
+        st.markdown("### Exports")
+        _ex1, _ex2, _ex3 = st.columns(3)
+        _ex1.download_button("Posts (CSV)", export_csv(_fb_records, CANONICAL_COLUMNS),
+                             file_name="facebook-posts.csv", mime="text/csv")
+        _ex2.download_button("Import history (CSV)",
+                             export_csv(_fb_imports, ["import_id", "page_id", "source", "filename",
+                                                      "imported_at", "records_imported", "duplicates",
+                                                      "rejected", "status"]),
+                             file_name="facebook-import-history.csv", mime="text/csv")
+        _ex3.download_button("Content gaps (CSV)",
+                             export_csv(_gap_rows, ["Page missing the topic", "Story cluster",
+                                                    "Example title", "Seen on page", "Posts in cluster",
+                                                    "Best engagement"]),
+                             file_name="facebook-content-gaps.csv", mime="text/csv")
+    if _fb_imports:
+        st.markdown("### Import history")
+        st.dataframe(pd.DataFrame(_fb_imports)[["imported_at", "page_id", "source", "filename",
+                                                "records_imported", "duplicates", "rejected", "status"]],
+                     use_container_width=True, hide_index=True)
 
 # Phase 2.4 — Competitor results (kept separate from Standard/News Lane
 # results so the three result types are never confused).
