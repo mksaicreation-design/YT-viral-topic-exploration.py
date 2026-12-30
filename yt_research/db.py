@@ -153,8 +153,35 @@ CREATE TABLE IF NOT EXISTS fb_post_snapshots (
     UNIQUE (import_id, post_id)
 );
 
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_key      TEXT NOT NULL UNIQUE,      -- human-stable key, e.g. 'curious-standard-weekly'
+    kind         TEXT NOT NULL,             -- standard_research | news_lane | competitor_cycle
+    profile_key  TEXT NOT NULL REFERENCES profiles(profile_key),
+    params_json  TEXT NOT NULL,             -- same shape as runs.params_json
+    cadence_json TEXT NOT NULL,             -- stored scheduling INTENT only; nothing executes it in 2.6c
+    enabled      INTEGER NOT NULL DEFAULT 0, -- jobs are always created disabled
+    created_at   TEXT NOT NULL,             -- ISO 8601 UTC
+    created_by   TEXT NOT NULL,             -- 'owner' | 'muse' (provenance)
+    notes        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS job_executions (
+    execution_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id         INTEGER NOT NULL REFERENCES jobs(job_id),
+    requested_at   TEXT NOT NULL,           -- ISO 8601 UTC
+    started_at     TEXT,
+    finished_at    TEXT,
+    status         TEXT NOT NULL DEFAULT 'queued', -- queued|running|complete|error|skipped_quota|skipped_disabled|skipped_duplicate|cancelled
+    run_id         INTEGER REFERENCES runs(run_id), -- set only when the attempt became a real run
+    quota_cost     INTEGER NOT NULL DEFAULT 0,      -- mirrors the linked run's cost; 0 for skips
+    trigger_source TEXT NOT NULL DEFAULT 'manual',  -- 'manual' | 'external' (2.6d); recorded, never acted on here
+    error          TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_snap_video ON video_snapshots(video_id);
 CREATE INDEX IF NOT EXISTS idx_runs_profile ON runs(profile_key, started_at);
+CREATE INDEX IF NOT EXISTS idx_exec_job ON job_executions(job_id, requested_at);
 """
 
 
@@ -216,6 +243,155 @@ def list_runs(conn, limit=20):
     )
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.6c — persistent job records & execution controls (storage only).
+# Jobs are stored intentions; executions are the ledger of attempts,
+# including attempts that never became a run. Nothing in this section
+# executes a job, schedules anything, or touches the quota guard.
+# ---------------------------------------------------------------------------
+
+JOB_KINDS = ("standard_research", "news_lane", "competitor_cycle")
+
+EXECUTION_STATUSES = (
+    "queued", "running", "complete", "error",
+    "skipped_quota", "skipped_disabled", "skipped_duplicate", "cancelled",
+)
+
+_EXECUTION_TERMINAL = (
+    "complete", "error",
+    "skipped_quota", "skipped_disabled", "skipped_duplicate", "cancelled",
+)
+
+
+def _as_json_text(value):
+    """Accept a dict (serialised) or a pre-serialised JSON string."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value)
+
+
+def create_job(conn, job_key, kind, profile_key, params, cadence,
+               created_by, notes=None):
+    """Store a new job definition, ALWAYS disabled. Returns the job_id.
+
+    A duplicate job_key is a named ValueError — an existing job is never
+    silently overwritten. `params` and `cadence` may be dicts or JSON
+    strings; they are stored verbatim (cadence is intent only).
+    """
+    if kind not in JOB_KINDS:
+        raise ValueError(
+            f"Unknown job kind: {kind!r} (expected one of {JOB_KINDS}).")
+    try:
+        cur = conn.execute(
+            "INSERT INTO jobs (job_key, kind, profile_key, params_json,"
+            " cadence_json, enabled, created_at, created_by, notes)"
+            " VALUES (?,?,?,?,?,0,?,?,?)",
+            (job_key, kind, profile_key, _as_json_text(params),
+             _as_json_text(cadence), _utc_now(), created_by, notes),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(
+            f"Cannot create job {job_key!r}: {exc}") from exc
+    conn.commit()
+    return cur.lastrowid
+
+
+def set_job_enabled(conn, job_id, enabled):
+    """The only writer of a job's enabled flag."""
+    conn.execute(
+        "UPDATE jobs SET enabled = ? WHERE job_id = ?",
+        (1 if enabled else 0, job_id),
+    )
+    conn.commit()
+
+
+def _job_row(cur):
+    row = cur.fetchone()
+    if row is None:
+        return None
+    cols = [d[0] for d in cur.description]
+    return dict(zip(cols, row))
+
+
+def get_job(conn, job_key):
+    """One job by its stable key, or None. Read-only."""
+    cur = conn.execute("SELECT * FROM jobs WHERE job_key = ?", (job_key,))
+    return _job_row(cur)
+
+
+def list_jobs(conn):
+    """All job definitions, oldest first. Read-only."""
+    cur = conn.execute("SELECT * FROM jobs ORDER BY job_id")
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def record_execution(conn, job_id, trigger_source="manual"):
+    """Open a 'queued' execution record for a job. Returns execution_id."""
+    cur = conn.execute(
+        "INSERT INTO job_executions (job_id, requested_at, status,"
+        " trigger_source) VALUES (?,?, 'queued', ?)",
+        (job_id, _utc_now(), trigger_source),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def start_execution(conn, execution_id):
+    conn.execute(
+        "UPDATE job_executions SET status = 'running', started_at = ?"
+        " WHERE execution_id = ?",
+        (_utc_now(), execution_id),
+    )
+    conn.commit()
+
+
+def finish_execution(conn, execution_id, status, run_id=None,
+                     quota_cost=0, error=None):
+    """Close an execution with a terminal status. When the attempt became
+    a real research run, pass its run_id and quota cost so the ledger
+    reconciles against runs and quota_ledger."""
+    if status not in _EXECUTION_TERMINAL:
+        raise ValueError(
+            f"Not a terminal execution status: {status!r} "
+            f"(expected one of {_EXECUTION_TERMINAL}).")
+    conn.execute(
+        "UPDATE job_executions SET status = ?, finished_at = ?,"
+        " run_id = ?, quota_cost = ?, error = ? WHERE execution_id = ?",
+        (status, _utc_now(), run_id, int(quota_cost), error, execution_id),
+    )
+    conn.commit()
+
+
+def list_executions(conn, job_id=None, limit=50):
+    """Execution records, newest first; optionally for one job. Read-only."""
+    if job_id is None:
+        cur = conn.execute(
+            "SELECT * FROM job_executions ORDER BY execution_id DESC"
+            " LIMIT ?", (int(limit),))
+    else:
+        cur = conn.execute(
+            "SELECT * FROM job_executions WHERE job_id = ?"
+            " ORDER BY execution_id DESC LIMIT ?",
+            (job_id, int(limit)))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def has_execution_in_window(conn, job_id, window_start, window_end):
+    """True when the job already has a non-cancelled execution requested
+    in [window_start, window_end). The duplicate-window guard a future
+    executor (Phase 2.6d) consults before starting a job; in 2.6c it is
+    a tested query with no caller."""
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM job_executions WHERE job_id = ?"
+        " AND status != 'cancelled'"
+        " AND requested_at >= ? AND requested_at < ?",
+        (job_id, window_start, window_end),
+    ).fetchone()
+    return count > 0
 
 
 def ensure_profile(conn, profile_key, display_name, platform="youtube"):
