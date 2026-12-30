@@ -14,9 +14,18 @@ from yt_research.profiles import (
     load_category_map,
     load_defaults,
     profile_by_key,
+    profile_list,
     region_label_for,
 )
 from yt_research.quota import QuotaGuard, check_run_allowed, estimate_run_cost
+from yt_research import job_triggers as _jobs_mod
+from yt_research.job_triggers import (
+    QuotaRefused as _JobQuotaRefused,
+    make_repo_files as _make_repo_files,
+    next_execution_info as _next_execution_info,
+    process_commands as _process_job_commands,
+    process_triggers as _process_job_triggers,
+)
 from yt_research.diagnostic import check_api_connection
 from yt_research.research import fetch_research
 from yt_research.clustering import add_cluster_columns
@@ -132,7 +141,7 @@ with st.sidebar:
     # News Lane (design approved 30 Dec 2026): a separate discovery mode
     # with regional passes, two-tier output and its own controls below.
     research_mode = st.radio(
-        "Research mode", ["Standard", "News lane", "Competitor", "Facebook"], horizontal=True,
+        "Research mode", ["Standard", "News lane", "Competitor", "Facebook", "Jobs"], horizontal=True,
         help="Standard: one scoped search with the subscriber limit. "
              "News lane: regional discovery passes (GB / US / Europe panels), "
              "no subscriber cap, results separated into story signals and "
@@ -1304,3 +1313,226 @@ except Exception:
 finally:
     if _hist_conn is not None:
         _hist_conn.close()
+
+# Phase 2.6d — Jobs: scheduled research via the authenticated
+# repository channel (final design, 30 Dec 2026). This page WRITES
+# NOTHING: jobs, enablement and executions change only through
+# trigger/command files in the private repo, filed by Muse on
+# Muhammad's instruction. Opening this page processes any pending
+# commands and triggers (execution requires a valid trigger; the
+# quota guard, duplicate prevention and the atomic claim all apply).
+if research_mode == "Jobs":
+    st.divider()
+    st.subheader("Scheduled jobs (Phase 2.6d)")
+    st.caption(
+        "Jobs run only from signed trigger files in the private "
+        "repository — there is no public run button, by design. "
+        "Opening this page processes pending commands and triggers.")
+
+    _job_region_codes = {"Worldwide": None, "United Kingdom": "GB",
+                         "United States": "US", "Canada": "CA",
+                         "Australia": "AU", "India": "IN"}
+
+    def _job_execute(_job):
+        """Run one claimed job through the existing research flows,
+        mirroring the manual flows exactly (guard first, fetch, record,
+        persist). Returns (run_id, quota_cost)."""
+        import json as _json
+        _params = _json.loads(_job["params_json"])
+        _conn = research_db.connect()
+        if _job["kind"] == "competitor_cycle":
+            _watch = [{"channel_id": c["channel_id"],
+                       "name": c.get("name", c["channel_id"])}
+                      for c in _params.get("channels", [])]
+            _vp = int(_params.get("videos_per_channel", 50))
+            _target = _params.get("target_channel_id") or None
+            _est = estimate_competitor_cost(len(_watch), _vp, bool(_target))
+            _allowed, _msg = check_run_allowed(_conn, _est)
+            if not _allowed:
+                raise _JobQuotaRefused(_msg)
+            _rdf, _profs, _tdf = run_competitor_cycle(
+                api_key.strip(), _watch, target_channel_id=_target,
+                videos_per_channel=_vp)
+            _guard = QuotaGuard(_conn)
+            _guard.record(_est)
+            research_db.ensure_profile(_conn, _job["profile_key"],
+                                       _job["profile_key"])
+            _run_id = research_db.start_run(
+                _conn, _job["profile_key"],
+                {"mode": "competitor",
+                 "channels": [w["channel_id"] for w in _watch],
+                 "videos_per_channel": _vp,
+                 "target": _target}, _est)
+            for _cid, _prof in _profs.items():
+                research_db.save_competitor_snapshot(_conn, _run_id,
+                                                     _cid, _prof)
+            _all = pd.concat([_rdf, _tdf], ignore_index=True) \
+                if not _tdf.empty else _rdf
+            research_db.save_competitor_videos(_conn, _run_id, _all)
+            research_db.finish_run(_conn, _run_id)
+            return _run_id, _est
+        _keywords = list(_params.get("keywords", []))
+        _days = int(_params.get("days", 7))
+        _mpk = int(_params.get("max_per_keyword", 10))
+        _est = estimate_run_cost(len(_keywords), _mpk)
+        _allowed, _msg = check_run_allowed(_conn, _est)
+        if not _allowed:
+            raise _JobQuotaRefused(_msg)
+        _result = fetch_research(
+            api_key.strip(), _keywords, _days, _mpk,
+            int(_params.get("max_subscribers", 0)),
+            int(_params.get("min_views", 0)),
+            _job_region_codes.get(_params.get("region", "Worldwide")),
+            _params.get("language", "Any"),
+            bool(_params.get("include_hidden_subscribers", False)),
+            category=None)
+        _guard = QuotaGuard(_conn)
+        _guard.record(_est)
+        research_db.ensure_profile(_conn, _job["profile_key"],
+                                   _job["profile_key"])
+        _run_params = dict(_params)
+        _run_id = research_db.start_run(_conn, _job["profile_key"],
+                                        _run_params, _est)
+        research_db.save_results(_conn, _run_id, _result)
+        research_db.finish_run(_conn, _run_id)
+        return _run_id, _est
+
+    _jobs_token = st.secrets.get("github_snapshots_token", "")
+    if _jobs_token:
+        try:
+            _job_files = _make_repo_files(_jobs_token)
+            _job_conn = research_db.connect()
+            _cmd_results = _process_job_commands(
+                _job_conn, _job_files,
+                __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc))
+            _trig_results = _process_job_triggers(
+                _job_conn, "research.db", _job_files,
+                __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc), _job_execute)
+            for _r in _cmd_results + _trig_results:
+                st.info(f"Job channel: {_r.get('job_key', '—')} — "
+                        f"{_r.get('outcome', '')}")
+        except Exception:
+            st.warning("Job channel processing was unavailable this "
+                       "visit; nothing was executed.")
+    else:
+        st.caption("Job channel inactive: the snapshots token is not "
+                   "configured, so no commands or triggers can be read.")
+
+    st.markdown("**Jobs**")
+    try:
+        _list_conn = research_db.connect()
+        _all_jobs = research_db.list_jobs(_list_conn)
+        if not _all_jobs:
+            st.caption("No jobs defined yet. Compose a create command "
+                       "below and give it to Muse in chat to file it.")
+        _now_utc = __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc)
+        for _j in _all_jobs:
+            _next_dt, _last = _next_execution_info(_list_conn, _j, _now_utc)
+            st.write(
+                f"- **{_j['job_key']}** · {_j['kind']} · profile "
+                f"`{_j['profile_key']}` · "
+                f"{'ENABLED' if _j['enabled'] else 'disabled'} · "
+                f"next: {_next_dt or 'manual only'} · "
+                f"last outcome: {_last or '—'}")
+        if _all_jobs:
+            _hist_key = st.selectbox(
+                "Execution history for",
+                [j["job_key"] for j in _all_jobs])
+            _hist_job = next(j for j in _all_jobs
+                             if j["job_key"] == _hist_key)
+            for _e in research_db.list_executions(
+                    _list_conn, job_id=_hist_job["job_id"], limit=20):
+                st.write(
+                    f"- #{_e['execution_id']} · {_e['status']} · "
+                    f"requested {_e['requested_at']} · "
+                    f"source {_e['trigger_source']} · "
+                    f"quota {_e['quota_cost'] if _e['quota_cost'] is not None else '—'} · "
+                    f"run {_e['run_id'] if _e['run_id'] is not None else '—'}")
+    except Exception:
+        st.caption("Job list unavailable.")
+
+    st.markdown("**Compose a command** — this form writes nothing. "
+                "Give the command to Muse in chat; Muse files it in "
+                "the private repository on your instruction, and this "
+                "page applies it on the next visit.")
+    import json as _json2
+    import uuid as _uuid2
+    from datetime import datetime as _dt2, timezone as _tz2, \
+        timedelta as _td2
+
+    def _command_doc(_doc):
+        _now = _dt2.now(_tz2.utc)
+        _doc["nonce"] = str(_uuid2.uuid4())
+        _doc["issued_at"] = _now.isoformat(timespec="seconds")
+        _doc["expires_at"] = (_now + _td2(minutes=30)).isoformat(
+            timespec="seconds")
+        return _json2.dumps(_doc, indent=2)
+
+    _cmd_kind = st.selectbox("Command", ["create", "enable", "disable"])
+    if _cmd_kind == "create":
+        _c_key = st.text_input("Job key", "curious-standard-weekly")
+        _c_kind = st.selectbox("Research mode",
+                               ["standard_research", "competitor_cycle"])
+        _yt_profiles = [p for p in profile_list()
+                        if (p.get("platform") or "youtube") == "youtube"]
+        _c_profile = st.selectbox(
+            "Profile", [p["key"] for p in _yt_profiles])
+        _c_keywords = st.text_area(
+            "Keywords (one per line, Standard jobs)", height=120)
+        _c_days = st.number_input("Lookback days", 1, 90, 7)
+        _c_mpk = st.number_input("Results per keyword", 1, 50, 10)
+        _c_maxsubs = st.number_input("Max subscribers (0 = no cap)",
+                                     0, 100000000, 3000)
+        _c_minviews = st.number_input("Minimum views", 0, 100000000,
+                                      1000)
+        _c_region = st.selectbox("Region",
+                                 list(_job_region_codes.keys()))
+        _c_language = st.selectbox("Language", ["Any", "English"])
+        _c_channels = st.text_area(
+            "Competitor channel IDs (one per line, Competitor jobs)",
+            height=80)
+        _c_cadence_type = st.selectbox("Cadence", ["weekly", "manual"])
+        _c_weekday = st.selectbox(
+            "Weekday (UTC)",
+            ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+             "Saturday", "Sunday"])
+        _c_time = st.text_input("Time (UTC, HH:MM)", "10:00")
+        if st.button("Compose create command"):
+            _params = {}
+            if _c_kind == "standard_research":
+                _params = {
+                    "keywords": [x.strip() for x in
+                                 _c_keywords.splitlines() if x.strip()],
+                    "days": int(_c_days), "max_per_keyword": int(_c_mpk),
+                    "max_subscribers": int(_c_maxsubs),
+                    "min_views": int(_c_minviews), "region": _c_region,
+                    "language": _c_language,
+                    "include_hidden_subscribers": False}
+            else:
+                _params = {
+                    "channels": [{"channel_id": x.strip()}
+                                 for x in _c_channels.splitlines()
+                                 if x.strip()],
+                    "videos_per_channel": 50,
+                    "target_channel_id": None}
+            _cadence = {}
+            if _c_cadence_type == "weekly":
+                _cadence = {
+                    "type": "weekly",
+                    "weekday": ["Monday", "Tuesday", "Wednesday",
+                                "Thursday", "Friday", "Saturday",
+                                "Sunday"].index(_c_weekday),
+                    "time_utc": _c_time}
+            st.code(_command_doc({
+                "type": "create", "job_key": _c_key, "kind": _c_kind,
+                "profile_key": _c_profile, "params": _params,
+                "cadence": _cadence, "created_by": "owner"}), "json")
+    else:
+        _e_key = st.text_input("Job key to " + _cmd_kind,
+                               "curious-standard-weekly")
+        if st.button(f"Compose {_cmd_kind} command"):
+            st.code(_command_doc({"type": _cmd_kind,
+                                  "job_key": _e_key}), "json")
