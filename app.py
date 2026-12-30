@@ -1106,7 +1106,7 @@ if isinstance(results, pd.DataFrame) and not results.empty:
             f"Views: {int(refrow['Views']):,} | Views/day: {refrow['Views/day']} | "
             f"Published: {refrow['Published']} | URL: {refrow['URL']}"
         )
-    reference_block = "\\n".join(refs) if refs else "No candidate video metadata available."
+    reference_block = "\n".join(refs) if refs else "No candidate video metadata available."
     prompt_text = f"""You are an expert YouTube researcher, fact-checker, and original scriptwriter.
 
 TASK
