@@ -191,6 +191,28 @@ class GitHubSnapshotStore:
                 f"Snapshot '{name}' is missing on GitHub: {', '.join(missing)}.")
         return files
 
+    def load_files(self, name, filenames):
+        """Exactly the named files of one snapshot as {filename: text};
+        GitHubNotFound when any named file is missing. Unlike
+        load_snapshot (which demands the store's full configured file
+        set), this serves callers whose authority on a snapshot's
+        contents is the snapshot's own manifest — e.g. state snapshots
+        written before a table existed carry fewer files, and their
+        manifest names precisely the files they do carry."""
+        self._check_name(name)
+        files = {}
+        missing = []
+        for filename in filenames:
+            content = self._get_file(self._snapshot_path(name, filename))
+            if content is None:
+                missing.append(filename)
+            else:
+                files[filename] = content
+        if missing:
+            raise GitHubNotFound(
+                f"Snapshot '{name}' is missing on GitHub: {', '.join(missing)}.")
+        return files
+
     def list_snapshots(self):
         """Snapshot names in the store, sorted (oldest first)."""
         status, parsed = self._request("GET", self.base_path)

@@ -254,3 +254,41 @@ def load_via_store(store, name):
     returns (data, manifest). Raises on any integrity problem."""
     files = store.load_snapshot(name)
     return parse_state_snapshot(files)
+
+
+def load_snapshot_files_lenient(store, name):
+    """Fetch a state snapshot's files following its OWN manifest.
+
+    The manifest is fetched first and names exactly the table files the
+    snapshot carries; only those are fetched. Snapshots written before
+    a table existed (e.g. pre-2.6c snapshots without jobs.json) load
+    completely this way, while the store's strict load_snapshot —
+    which demands the full current file set — would reject them.
+    A file the manifest names but GitHub lacks is still a hard error
+    (GitHubNotFound from the store): leniency covers files the
+    manifest never claimed, never files it did. Full verification
+    (schema, hashes, row counts, totals) happens in
+    parse_state_snapshot, unchanged."""
+    manifest_files = store.load_files(name, ["manifest.json"])
+    try:
+        manifest = json.loads(manifest_files["manifest.json"])
+    except ValueError:
+        raise ValueError("Snapshot manifest.json is not valid JSON.")
+    tables_meta = manifest.get("tables")
+    if not isinstance(tables_meta, dict):
+        raise ValueError("Snapshot manifest does not describe its tables.")
+    wanted = []
+    for meta in tables_meta.values():
+        filename = meta.get("file") if isinstance(meta, dict) else None
+        if not filename:
+            raise ValueError("Snapshot manifest names a table without a file.")
+        wanted.append(filename)
+    files = dict(manifest_files)
+    files.update(store.load_files(name, wanted))
+    return files
+
+
+def load_via_store_lenient(store, name):
+    """Leniently load and fully verify a state snapshot (see
+    load_snapshot_files_lenient); returns (data, manifest)."""
+    return parse_state_snapshot(load_snapshot_files_lenient(store, name))

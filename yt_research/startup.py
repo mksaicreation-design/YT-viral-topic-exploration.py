@@ -57,6 +57,19 @@ _GITHUB_REPO = "facebook-automation-system"  # PRIVATE — the only snapshot des
 _backup_lock = threading.Lock()
 
 
+# Tables a database must hold to be considered healthy: the original
+# core set plus profiles. Tables added by later phases (Phase 2.6c's
+# jobs / job_executions) are NOT required here — db.connect() creates
+# them on first use, so an older database that lacks them is healthy,
+# never "corrupt". (Requiring them would stop the app on any in-place
+# code update over an older database.)
+_CORE_TABLES = (
+    "runs", "videos", "video_snapshots",
+    "competitor_channels", "competitor_snapshots", "competitor_videos",
+    "quota_ledger", "profiles",
+)
+
+
 def _check_health(db_path):
     """(healthy, detail): read-only integrity + schema check."""
     try:
@@ -67,7 +80,7 @@ def _check_health(db_path):
                 return False, f"integrity_check reported: {row[0] if row else 'no result'}"
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
-            missing = [t for t in (*ss.TABLES, "profiles") if t not in tables]
+            missing = [t for t in _CORE_TABLES if t not in tables]
             if missing:
                 return False, f"missing expected tables: {', '.join(missing)}"
             return True, "integrity ok"
@@ -136,7 +149,10 @@ def ensure_database(db_path="research.db", token=None, transport=None):
     verified, failures = [], []
     for name in sorted(names, reverse=True):
         try:
-            files = store.load_snapshot(name)
+            # Lenient, manifest-driven load (2.6c hotfix): snapshots
+            # written before a table existed carry fewer files and are
+            # valid; the store's strict loader would reject them all.
+            files = ss.load_snapshot_files_lenient(store, name)
             _data, manifest = ss.parse_state_snapshot(files)
             verified.append((name, files, manifest))
         except Exception as exc:
